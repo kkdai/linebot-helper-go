@@ -1,0 +1,25 @@
+package fixture
+
+import (
+	"net/http"
+	"net/url"
+)
+
+func violations() {
+	_ = &http.Client{}
+	_ = http.DefaultClient
+	_, _ = http.Get("https://example.com")
+	_, _ = http.Post("https://example.com", "text/plain", nil)
+	_, _ = http.Head("https://example.com")
+	_, _ = http.PostForm("https://example.com", url.Values{})
+
+	// ssrf:allow
+	_ = &http.Client{}
+}
+
+func allowed() {
+	// ssrf:allow talks only to a fixed third-party API, not a user URL
+	_ = &http.Client{}
+
+	_ = &http.Client{} // ssrf:allow same-line exemption for fixed API
+}
