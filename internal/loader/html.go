@@ -68,7 +68,7 @@ func ParseHTML(rawHTML string, toMarkdown bool) string {
 // LoadHTMLWithHTTP fetches HTML via standard HTTP with browser headers and PTT over18 cookie.
 func LoadHTMLWithHTTP(ctx context.Context, rawURL string, toMarkdown bool, client *http.Client) (string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 25 * time.Second}
+		client = NewSafeHTTPClient(25 * time.Second)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -87,7 +87,7 @@ func LoadHTMLWithHTTP(ctx context.Context, rawURL string, toMarkdown bool, clien
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := readBodyWithLimit(resp.Body, bodyReadLimit)
 	if err != nil {
 		return "", err
 	}

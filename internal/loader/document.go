@@ -65,7 +65,7 @@ func DetectDocumentFormat(ctx context.Context, rawURL string, client *http.Clien
 	}
 
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = NewSafeHTTPClient(10 * time.Second)
 	}
 	headCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -94,7 +94,7 @@ func DetectDocumentFormat(ctx context.Context, rawURL string, client *http.Clien
 // LoadDocument downloads the document from rawURL and converts its contents to Markdown/text.
 func LoadDocument(ctx context.Context, rawURL, docFormat string, client *http.Client) (string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = NewSafeHTTPClient(30 * time.Second)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -114,7 +114,7 @@ func LoadDocument(ctx context.Context, rawURL, docFormat string, client *http.Cl
 		return "", fmt.Errorf("failed to download document (%d): %s", resp.StatusCode, rawURL)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := readBodyWithLimit(resp.Body, bodyReadLimit)
 	if err != nil {
 		return "", err
 	}

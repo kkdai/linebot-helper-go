@@ -60,6 +60,8 @@ func TestLoaderFallbackChainOnTimeout(t *testing.T) {
 	defer srv.Close()
 
 	l := NewLoader("", "single-file")
+	l.HTTPClient = srv.Client()
+	l.validateURL = func(string) error { return nil }
 	// Simulate SingleFile failing/timing out so fallback moves to HTTP
 	l.SingleFileRunner = func(ctx context.Context, rawURL, singleFilePath string) (string, error) {
 		return "", fmt.Errorf("simulated singlefile failure")
