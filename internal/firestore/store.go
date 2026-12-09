@@ -266,13 +266,13 @@ type firestoreDocument struct {
 }
 
 type firestoreValue struct {
-	NullValue    *string               `json:"nullValue,omitempty"`
-	BooleanValue *bool                 `json:"booleanValue,omitempty"`
-	IntegerValue *string               `json:"integerValue,omitempty"`
-	DoubleValue  *float64              `json:"doubleValue,omitempty"`
-	StringValue  *string               `json:"stringValue,omitempty"`
-	ArrayValue   *firestoreArrayValue  `json:"arrayValue,omitempty"`
-	MapValue     *firestoreMapValue    `json:"mapValue,omitempty"`
+	NullValue    *string              `json:"nullValue,omitempty"`
+	BooleanValue *bool                `json:"booleanValue,omitempty"`
+	IntegerValue *string              `json:"integerValue,omitempty"`
+	DoubleValue  *float64             `json:"doubleValue,omitempty"`
+	StringValue  *string              `json:"stringValue,omitempty"`
+	ArrayValue   *firestoreArrayValue `json:"arrayValue,omitempty"`
+	MapValue     *firestoreMapValue   `json:"mapValue,omitempty"`
 }
 
 type firestoreArrayValue struct {

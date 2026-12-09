@@ -79,7 +79,7 @@ func BuildSummaryBubble(title, summaryAnalysis, url, docID string) map[string]an
 		"type": "bubble",
 		"size": "mega",
 		"header": map[string]any{
-			"type": "box",
+			"type":   "box",
 			"layout": "vertical",
 			"contents": []any{
 				map[string]any{

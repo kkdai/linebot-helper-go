@@ -34,16 +34,16 @@ type Config struct {
 	WebhookDomain        string
 
 	// Agent / Model settings
-	ChatModel              string
-	OrchestratorModel      string
-	FastModel              string
-	VoiceModel             string
-	SessionTimeoutMinutes  int
-	MaxHistoryLength       int
-	MaxOutputTokens        int
-	Temperature            float32
-	EnableGrounding        bool
-	EnableMapsGrounding    bool
+	ChatModel             string
+	OrchestratorModel     string
+	FastModel             string
+	VoiceModel            string
+	SessionTimeoutMinutes int
+	MaxHistoryLength      int
+	MaxOutputTokens       int
+	Temperature           float32
+	EnableGrounding       bool
+	EnableMapsGrounding   bool
 }
 
 // LoadFromEnv loads configuration from environment variables and validates required fields.

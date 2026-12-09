@@ -107,6 +107,7 @@ func LoadHTMLWithFirecrawl(ctx context.Context, rawURL, apiKey, firecrawlBaseURL
 		firecrawlBaseURL = DefaultFirecrawlBaseURL
 	}
 	if client == nil {
+		// ssrf:allow talks only to the Firecrawl API, not the user URL
 		client = &http.Client{Timeout: 35 * time.Second}
 	}
 
