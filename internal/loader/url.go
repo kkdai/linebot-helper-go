@@ -38,6 +38,14 @@ type Loader struct {
 	HTTPClient        *http.Client
 	YouTubeSummarizer func(ctx context.Context, rawURL, mode string) (string, error)
 	SingleFileRunner  func(ctx context.Context, rawURL, singleFilePath string) (string, error)
+	validateURL       func(string) error
+}
+
+func (l *Loader) checkURL(rawURL string) error {
+	if l.validateURL != nil {
+		return l.validateURL(rawURL)
+	}
+	return ValidateURL(rawURL)
 }
 
 // NewLoader creates a new Loader instance.
@@ -49,7 +57,7 @@ func NewLoader(firecrawlKey, singleFilePath string) *Loader {
 		FirecrawlKey:     firecrawlKey,
 		FirecrawlBaseURL: DefaultFirecrawlBaseURL,
 		SingleFilePath:   singleFilePath,
-		HTTPClient:       &http.Client{Timeout: 30 * time.Second},
+		HTTPClient:       NewSafeHTTPClient(30 * time.Second),
 		SingleFileRunner: LoadHTMLWithSingleFile,
 	}
 }
@@ -89,6 +97,9 @@ func (l *Loader) LoadURL(ctx context.Context, rawURL, youtubeMode string) (strin
 		youtubeMode = "normal"
 	}
 	rawURL = ReplaceDomain(rawURL)
+	if err := l.checkURL(rawURL); err != nil {
+		return "", err
+	}
 
 	if IsYouTubeURL(rawURL) {
 		if l.YouTubeSummarizer == nil {
@@ -206,6 +217,13 @@ func (l *Loader) LoadURLContent(ctx context.Context, rawURL, youtubeMode string)
 		youtubeMode = "normal"
 	}
 	rawURL = ReplaceDomain(rawURL)
+	if err := l.checkURL(rawURL); err != nil {
+		return ContentResult{
+			Status:       "error",
+			ErrorMessage: err.Error(),
+			URL:          rawURL,
+		}
+	}
 
 	if IsYouTubeURL(rawURL) {
 		if l.YouTubeSummarizer == nil {
