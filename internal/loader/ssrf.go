@@ -1,6 +1,7 @@
 package loader
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -72,6 +73,50 @@ func ValidateURL(rawURL string) error {
 		return nil
 	}
 
+	return nil
+}
+
+type resolver interface {
+	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
+}
+
+// ValidateURLResolved runs ValidateURL and, for non-IP-literal hostnames, resolves
+// the host via r and rejects the URL if resolution fails or any returned IP is blocked.
+//
+// Residual risk: the SingleFile browser re-resolves the hostname and follows redirects
+// itself, so this narrows DNS-rebinding and static-DNS bypasses but does not close them.
+func ValidateURLResolved(ctx context.Context, rawURL string, r resolver) error {
+	if err := ValidateURL(rawURL); err != nil {
+		return err
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	host := u.Hostname()
+	if _, err := netip.ParseAddr(host); err == nil {
+		return nil
+	}
+	if _, ok := parseLegacyIPv4(host); ok {
+		return nil
+	}
+
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	addrs, err := r.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return fmt.Errorf("blocked address %q: DNS lookup failed: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return fmt.Errorf("blocked address %q: DNS lookup returned no addresses", host)
+	}
+	for _, addr := range addrs {
+		if isBlockedIP(addr) {
+			return fmt.Errorf("blocked address %q: resolves to private or reserved IP %s", host, addr)
+		}
+	}
 	return nil
 }
 

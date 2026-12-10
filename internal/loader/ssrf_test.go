@@ -2,6 +2,8 @@ package loader
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -210,4 +212,204 @@ func TestLoadURLContentRejectsBlockedURLBeforeSingleFile(t *testing.T) {
 	if called {
 		t.Error("SingleFileRunner should not have been called for blocked URL")
 	}
+}
+
+type fakeResolver struct {
+	addrs map[string][]netip.Addr
+	err   error
+	calls int
+}
+
+func (f *fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	if ips, ok := f.addrs[host]; ok {
+		return ips, nil
+	}
+	return nil, errors.New("no such host")
+}
+
+type stubRoundTripper func(*http.Request) (*http.Response, error)
+
+func (fn stubRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func TestValidateURLResolved(t *testing.T) {
+	t.Run("hostname resolving to loopback is rejected", func(t *testing.T) {
+		r := &fakeResolver{
+			addrs: map[string][]netip.Addr{
+				"evil.example": {netip.MustParseAddr("127.0.0.1")},
+			},
+		}
+		err := ValidateURLResolved(context.Background(), "https://evil.example/secret", r)
+		if err == nil {
+			t.Fatal("expected error for evil.example resolving to 127.0.0.1, got nil")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "blocked") {
+			t.Errorf("expected error containing 'blocked', got: %v", err)
+		}
+	})
+
+	t.Run("hostname resolving to public and private IP is rejected", func(t *testing.T) {
+		r := &fakeResolver{
+			addrs: map[string][]netip.Addr{
+				"mixed.example": {
+					netip.MustParseAddr("93.184.216.34"),
+					netip.MustParseAddr("10.0.0.1"),
+				},
+			},
+		}
+		err := ValidateURLResolved(context.Background(), "https://mixed.example/", r)
+		if err == nil {
+			t.Fatal("expected error when any resolved IP is private, got nil")
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "blocked") {
+			t.Errorf("expected error containing 'blocked', got: %v", err)
+		}
+	})
+
+	t.Run("hostname resolving only to public IP is accepted", func(t *testing.T) {
+		r := &fakeResolver{
+			addrs: map[string][]netip.Addr{
+				"good.example": {netip.MustParseAddr("93.184.216.34")},
+			},
+		}
+		if err := ValidateURLResolved(context.Background(), "https://good.example/page", r); err != nil {
+			t.Errorf("expected nil error for public IP, got: %v", err)
+		}
+	})
+
+	t.Run("lookup error fails closed", func(t *testing.T) {
+		r := &fakeResolver{
+			err: errors.New("dns server unreachable"),
+		}
+		err := ValidateURLResolved(context.Background(), "https://unknown.example/", r)
+		if err == nil {
+			t.Fatal("expected error when DNS lookup fails, got nil")
+		}
+	})
+
+	t.Run("public IP literal skips DNS lookup", func(t *testing.T) {
+		r := &fakeResolver{
+			err: errors.New("resolver should not be called for IP literal"),
+		}
+		if err := ValidateURLResolved(context.Background(), "https://93.184.216.34/page", r); err != nil {
+			t.Errorf("expected nil error for public IP literal, got: %v", err)
+		}
+		if r.calls != 0 {
+			t.Errorf("expected 0 resolver calls for IP literal, got %d", r.calls)
+		}
+	})
+}
+
+func TestLoaderDNSGuardBeforeSingleFile(t *testing.T) {
+	newStubHTTPClient := func() *http.Client {
+		return &http.Client{
+			Transport: stubRoundTripper(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"text/html"}},
+					Body:       io.NopCloser(strings.NewReader("<html><body>ok</body></html>")),
+					Request:    req,
+				}, nil
+			}),
+		}
+	}
+
+	rejectedCases := []struct {
+		name     string
+		rawURL   string
+		resolver *fakeResolver
+		wantSub  string
+	}{
+		{
+			name:   "evil.example resolves to 127.0.0.1",
+			rawURL: "https://evil.example/admin",
+			resolver: &fakeResolver{
+				addrs: map[string][]netip.Addr{
+					"evil.example": {netip.MustParseAddr("127.0.0.1")},
+				},
+			},
+			wantSub: "blocked",
+		},
+		{
+			name:   "mixed public and private addresses",
+			rawURL: "https://mixed.example/page",
+			resolver: &fakeResolver{
+				addrs: map[string][]netip.Addr{
+					"mixed.example": {
+						netip.MustParseAddr("93.184.216.34"),
+						netip.MustParseAddr("169.254.169.254"),
+					},
+				},
+			},
+			wantSub: "blocked",
+		},
+		{
+			name:   "lookup error fails closed",
+			rawURL: "https://nxdomain.example/page",
+			resolver: &fakeResolver{
+				err: errors.New("dns lookup failed"),
+			},
+		},
+	}
+
+	for _, tc := range rejectedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := NewLoader("", "single-file")
+			l.HTTPClient = newStubHTTPClient()
+			l.resolver = tc.resolver
+			l.SingleFileRunner = func(ctx context.Context, rawURL, singleFilePath string) (string, error) {
+				t.Fatalf("SingleFileRunner must not be called for rejected URL %q", rawURL)
+				return "", nil
+			}
+
+			if _, err := l.LoadURL(context.Background(), tc.rawURL, "normal"); err == nil {
+				t.Errorf("LoadURL(%q) = nil error, want rejection", tc.rawURL)
+			} else if tc.wantSub != "" && !strings.Contains(strings.ToLower(err.Error()), tc.wantSub) {
+				t.Errorf("LoadURL(%q) error = %q, want substring %q", tc.rawURL, err.Error(), tc.wantSub)
+			}
+
+			res := l.LoadURLContent(context.Background(), tc.rawURL, "normal")
+			if res.Status != "error" || res.ErrorMessage == "" {
+				t.Errorf("LoadURLContent(%q) = %+v, want error status", tc.rawURL, res)
+			} else if tc.wantSub != "" && !strings.Contains(strings.ToLower(res.ErrorMessage), tc.wantSub) {
+				t.Errorf("LoadURLContent(%q) error = %q, want substring %q", tc.rawURL, res.ErrorMessage, tc.wantSub)
+			}
+		})
+	}
+
+	t.Run("public IP 93.184.216.34 is accepted", func(t *testing.T) {
+		l := NewLoader("", "single-file")
+		l.HTTPClient = newStubHTTPClient()
+		l.resolver = &fakeResolver{
+			addrs: map[string][]netip.Addr{
+				"good.example": {netip.MustParseAddr("93.184.216.34")},
+			},
+		}
+		sfCalls := 0
+		l.SingleFileRunner = func(ctx context.Context, rawURL, singleFilePath string) (string, error) {
+			sfCalls++
+			return "loaded page content", nil
+		}
+
+		content, err := l.LoadURL(context.Background(), "https://good.example/article", "normal")
+		if err != nil {
+			t.Fatalf("LoadURL(good.example) unexpected error: %v", err)
+		}
+		if content != "loaded page content" {
+			t.Errorf("LoadURL(good.example) = %q, want %q", content, "loaded page content")
+		}
+
+		res := l.LoadURLContent(context.Background(), "https://good.example/article", "normal")
+		if res.Status != "success" || res.Content != "loaded page content" {
+			t.Errorf("LoadURLContent(good.example) = %+v, want success with loaded page content", res)
+		}
+		if sfCalls != 2 {
+			t.Errorf("expected SingleFileRunner called twice, got %d", sfCalls)
+		}
+	})
 }

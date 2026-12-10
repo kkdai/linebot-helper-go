@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -39,13 +40,23 @@ type Loader struct {
 	YouTubeSummarizer func(ctx context.Context, rawURL, mode string) (string, error)
 	SingleFileRunner  func(ctx context.Context, rawURL, singleFilePath string) (string, error)
 	validateURL       func(string) error
+	resolver          resolver
 }
 
-func (l *Loader) checkURL(rawURL string) error {
+func (l *Loader) checkURL(ctx context.Context, rawURL string) error {
 	if l.validateURL != nil {
 		return l.validateURL(rawURL)
 	}
-	return ValidateURL(rawURL)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	r := l.resolver
+	if r == nil {
+		r = net.DefaultResolver
+	}
+	return ValidateURLResolved(lookupCtx, rawURL, r)
 }
 
 // NewLoader creates a new Loader instance.
@@ -97,7 +108,7 @@ func (l *Loader) LoadURL(ctx context.Context, rawURL, youtubeMode string) (strin
 		youtubeMode = "normal"
 	}
 	rawURL = ReplaceDomain(rawURL)
-	if err := l.checkURL(rawURL); err != nil {
+	if err := l.checkURL(ctx, rawURL); err != nil {
 		return "", err
 	}
 
@@ -217,7 +228,7 @@ func (l *Loader) LoadURLContent(ctx context.Context, rawURL, youtubeMode string)
 		youtubeMode = "normal"
 	}
 	rawURL = ReplaceDomain(rawURL)
-	if err := l.checkURL(rawURL); err != nil {
+	if err := l.checkURL(ctx, rawURL); err != nil {
 		return ContentResult{
 			Status:       "error",
 			ErrorMessage: err.Error(),
