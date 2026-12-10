@@ -15,7 +15,7 @@ Run `./scripts/check.sh` (same command as CI).
 
 ## Repo Facts
 
-- Go version: `1.26.1` (`go.mod`).
+- Go version: `1.26.11` (`go.mod`).
 - Package layout: `internal/handlers`, `internal/agents`, `internal/loader`, `internal/services`, `internal/line`, `internal/gemini`, `internal/firestore` (plus `internal/ai`, `internal/config`, `internal/voice`).
 - Secrets are loaded only via environment variables (`internal/config/config.go`).
 - Never log secrets or API keys.
