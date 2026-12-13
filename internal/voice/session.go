@@ -26,6 +26,10 @@ const (
 	InitReadLimit    int64 = 64 * 1024        // 64 KiB before init/auth
 	BrowserReadLimit int64 = 1 * 1024 * 1024  // 1 MiB after init
 	LiveReadLimit    int64 = 16 * 1024 * 1024 // 16 MiB from Gemini Live
+
+	// DefaultMinPTTAudioBytes is 300 ms of 16 kHz 16-bit mono PCM (16000 * 2 * 0.3).
+	DefaultMinPTTAudioBytes  = 9600
+	DefaultMaxPTTBufferBytes = 64 * 1024
 )
 
 // ResumeHandleStore persists Gemini Live session resumption handles per user.
@@ -107,6 +111,8 @@ type SessionConfig struct {
 	MaxQuickRecoveries   int
 	BrowserSendBuffer    int
 	GeminiSendBuffer     int
+	MinPTTAudioBytes     int
+	MaxPTTBufferBytes    int
 }
 
 func (c *SessionConfig) withDefaults() SessionConfig {
@@ -144,7 +150,23 @@ func (c *SessionConfig) withDefaults() SessionConfig {
 	if out.GeminiSendBuffer <= 0 {
 		out.GeminiSendBuffer = DefaultSendBuffer
 	}
+	if out.MinPTTAudioBytes <= 0 {
+		out.MinPTTAudioBytes = DefaultMinPTTAudioBytes
+	}
+	if out.MaxPTTBufferBytes <= 0 {
+		out.MaxPTTBufferBytes = DefaultMaxPTTBufferBytes
+	}
 	return out
+}
+
+type attemptStats struct {
+	audioChunksSent int
+	activityStarts  int
+	activityEnds    int
+	textsSent       int
+	tooShortDrops   int
+	lastClientEvent string
+	lastClientAt    time.Time
 }
 
 type liveConn struct {
@@ -152,6 +174,7 @@ type liveConn struct {
 	writer *wsWriter
 	ctx    context.Context
 	cancel context.CancelFunc
+	stats  attemptStats
 }
 
 // Session manages one browser WebSocket connection across one or more Gemini Live sessions.
@@ -166,11 +189,15 @@ type Session struct {
 	cfg       SessionConfig
 	toolWG    sync.WaitGroup
 
-	mu           sync.Mutex
-	activeLive   *liveConn
-	activityOpen bool
-	interrupted  bool
-	turns        []Turn
+	mu               sync.Mutex
+	activeLive       *liveConn
+	pttPressing      bool
+	activityStarted  bool
+	pttAudioBuf      [][]byte
+	pttAudioBufBytes int
+	modelTurnActive  bool
+	interrupted      bool
+	turns            []Turn
 }
 
 // NewSession creates a Session for an already-upgraded and authenticated browser WebSocket.
@@ -200,21 +227,18 @@ func (s *Session) setActiveLive(lc *liveConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeLive = lc
-	s.activityOpen = false
+	s.pttPressing = false
+	s.activityStarted = false
+	s.pttAudioBuf = nil
+	s.pttAudioBufBytes = 0
+	s.modelTurnActive = false
 	s.interrupted = false
 }
 
-func (s *Session) clearActiveLive() {
+func (s *Session) setModelTurnActive(v bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.activeLive = nil
-	s.activityOpen = false
-}
-
-func (s *Session) setInterrupted(v bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.interrupted = v
+	s.modelTurnActive = v
 }
 
 func (s *Session) consumeInterrupted() bool {
@@ -232,6 +256,7 @@ func (s *Session) Run(ctx context.Context) error {
 	defer cancel()
 
 	redactedUser := RedactUserID(s.cfg.UserID)
+	redactedSession := RedactUserID(s.cfg.SessionID)
 
 	browserWriter := newWSWriter(
 		s.browserWS,
@@ -239,7 +264,7 @@ func (s *Session) Run(ctx context.Context) error {
 		s.cfg.WriteTimeout,
 		s.cfg.PingInterval,
 		func(err error) {
-			slog.Warn("Voice browser write error", "session_id", s.cfg.SessionID, "user", redactedUser, "error", SanitizeError(err, s.cfg.APIKey))
+			slog.Warn("Voice browser write error", "session_id", redactedSession, "user", redactedUser, "error", SanitizeError(err, s.cfg.APIKey))
 			cancel()
 		},
 	)
@@ -286,7 +311,7 @@ func (s *Session) Run(ctx context.Context) error {
 		defer wg.Done()
 		defer close(browserReaderDone)
 		defer cancel()
-		s.browserReaderLoop(sessionCtx)
+		s.browserReaderLoop(sessionCtx, browserWriter)
 	}()
 
 	// Gemini Live lifecycle manager goroutine.
@@ -304,17 +329,29 @@ func (s *Session) Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *Session) browserReaderLoop(ctx context.Context) {
+func makeAudioPayload(data []byte) map[string]any {
+	return map[string]any{
+		"realtimeInput": map[string]any{
+			"audio": map[string]any{
+				"data":     base64.StdEncoding.EncodeToString(data),
+				"mimeType": "audio/pcm;rate=16000",
+			},
+		},
+	}
+}
+
+func (s *Session) browserReaderLoop(ctx context.Context, browserWriter *wsWriter) {
 	redactedUser := RedactUserID(s.cfg.UserID)
+	redactedSession := RedactUserID(s.cfg.SessionID)
 	for {
 		msgType, data, err := s.browserWS.ReadMessage()
 		if err != nil {
 			if errors.Is(err, websocket.ErrReadLimit) {
-				slog.Warn("Voice browser frame exceeded read limit", "session_id", s.cfg.SessionID, "user", redactedUser, "close_code", websocket.CloseMessageTooBig)
+				slog.Warn("Voice browser frame exceeded read limit", "session_id", redactedSession, "user", redactedUser, "close_code", websocket.CloseMessageTooBig)
 				return
 			}
 			if ctx.Err() == nil {
-				slog.Info("Voice browser disconnected", "session_id", s.cfg.SessionID, "user", redactedUser, "close_code", extractCloseCode(err))
+				slog.Info("Voice browser disconnected", "session_id", redactedSession, "user", redactedUser, "close_code", extractCloseCode(err))
 			}
 			return
 		}
@@ -327,22 +364,71 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			if len(data) == 0 {
 				continue
 			}
-			s.mu.Lock()
-			lc := s.activeLive
-			allowAudio := lc != nil && (s.cfg.Handsfree || s.activityOpen)
-			s.mu.Unlock()
-			if !allowAudio {
+			now := time.Now()
+			if s.cfg.Handsfree {
+				s.mu.Lock()
+				lc := s.activeLive
+				if lc != nil {
+					lc.stats.audioChunksSent++
+					lc.stats.lastClientEvent = "audio"
+					lc.stats.lastClientAt = now
+				}
+				s.mu.Unlock()
+				if lc != nil {
+					_ = lc.writer.SendJSON(lc.ctx, makeAudioPayload(data))
+				}
 				continue
 			}
-			payload := map[string]any{
-				"realtimeInput": map[string]any{
-					"audio": map[string]any{
-						"data":     base64.StdEncoding.EncodeToString(data),
-						"mimeType": "audio/pcm;rate=16000",
-					},
-				},
+
+			// PTT mode: drop audio outside an active press; buffer until MinPTTAudioBytes
+			// before sending activityStart + buffered chunks to avoid empty-turn 1007 closes.
+			var (
+				lc            *liveConn
+				flushStart    bool
+				bufferedChunk [][]byte
+				streamDirect  bool
+			)
+			s.mu.Lock()
+			lc = s.activeLive
+			if lc != nil && s.pttPressing {
+				lc.stats.lastClientEvent = "audio"
+				lc.stats.lastClientAt = now
+				if s.activityStarted {
+					lc.stats.audioChunksSent++
+					streamDirect = true
+				} else {
+					if s.pttAudioBufBytes+len(data) <= s.cfg.MaxPTTBufferBytes || s.pttAudioBufBytes == 0 {
+						chunkCopy := make([]byte, len(data))
+						copy(chunkCopy, data)
+						s.pttAudioBuf = append(s.pttAudioBuf, chunkCopy)
+						s.pttAudioBufBytes += len(chunkCopy)
+					}
+					if s.pttAudioBufBytes >= s.cfg.MinPTTAudioBytes {
+						s.activityStarted = true
+						s.interrupted = false
+						flushStart = true
+						bufferedChunk = s.pttAudioBuf
+						s.pttAudioBuf = nil
+						s.pttAudioBufBytes = 0
+						lc.stats.activityStarts++
+						lc.stats.audioChunksSent += len(bufferedChunk)
+					}
+				}
 			}
-			_ = lc.writer.SendJSON(lc.ctx, payload)
+			s.mu.Unlock()
+
+			if flushStart && lc != nil {
+				_ = lc.writer.SendJSON(lc.ctx, map[string]any{
+					"realtimeInput": map[string]any{
+						"activityStart": map[string]any{},
+					},
+				})
+				for _, chunk := range bufferedChunk {
+					_ = lc.writer.SendJSON(lc.ctx, makeAudioPayload(chunk))
+				}
+			} else if streamDirect && lc != nil {
+				_ = lc.writer.SendJSON(lc.ctx, makeAudioPayload(data))
+			}
 			continue
 		}
 
@@ -355,6 +441,7 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			continue
 		}
 		etype, _ := event["type"].(string)
+		now := time.Now()
 		switch etype {
 		case "start_of_speech":
 			if s.cfg.Handsfree {
@@ -362,17 +449,17 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			}
 			s.mu.Lock()
 			lc := s.activeLive
-			if lc == nil || s.activityOpen {
+			if lc == nil || s.pttPressing {
 				s.mu.Unlock()
 				continue
 			}
-			s.activityOpen = true
+			s.pttPressing = true
+			s.activityStarted = false
+			s.pttAudioBuf = nil
+			s.pttAudioBufBytes = 0
+			lc.stats.lastClientEvent = "start_of_speech"
+			lc.stats.lastClientAt = now
 			s.mu.Unlock()
-			_ = lc.writer.SendJSON(lc.ctx, map[string]any{
-				"realtimeInput": map[string]any{
-					"activityStart": map[string]any{},
-				},
-			})
 
 		case "end_of_speech":
 			if s.cfg.Handsfree {
@@ -380,17 +467,35 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			}
 			s.mu.Lock()
 			lc := s.activeLive
-			if lc == nil || !s.activityOpen {
+			if lc == nil || !s.pttPressing {
 				s.mu.Unlock()
 				continue
 			}
-			s.activityOpen = false
+			wasStarted := s.activityStarted
+			s.pttPressing = false
+			s.activityStarted = false
+			s.pttAudioBuf = nil
+			s.pttAudioBufBytes = 0
+			lc.stats.lastClientEvent = "end_of_speech"
+			lc.stats.lastClientAt = now
+			if wasStarted {
+				lc.stats.activityEnds++
+			} else {
+				lc.stats.tooShortDrops++
+			}
 			s.mu.Unlock()
-			_ = lc.writer.SendJSON(lc.ctx, map[string]any{
-				"realtimeInput": map[string]any{
-					"activityEnd": map[string]any{},
-				},
-			})
+
+			if wasStarted {
+				_ = lc.writer.SendJSON(lc.ctx, map[string]any{
+					"realtimeInput": map[string]any{
+						"activityEnd": map[string]any{},
+					},
+				})
+			} else {
+				_ = browserWriter.SendJSON(ctx, map[string]string{
+					"type": "too_short",
+				})
+			}
 
 		case "text":
 			text, _ := event["text"].(string)
@@ -400,6 +505,12 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			}
 			s.mu.Lock()
 			lc := s.activeLive
+			if lc != nil {
+				s.interrupted = false
+				lc.stats.textsSent++
+				lc.stats.lastClientEvent = "text"
+				lc.stats.lastClientAt = now
+			}
 			s.mu.Unlock()
 			if lc != nil {
 				_ = lc.writer.SendJSON(lc.ctx, map[string]any{
@@ -410,15 +521,29 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 			}
 
 		case "interrupt":
-			s.setInterrupted(true)
+			s.mu.Lock()
+			if s.modelTurnActive {
+				s.interrupted = true
+			}
+			if s.activeLive != nil {
+				s.activeLive.stats.lastClientEvent = "interrupt"
+				s.activeLive.stats.lastClientAt = now
+			}
+			s.mu.Unlock()
 
 		case "client_error":
+			s.mu.Lock()
+			if s.activeLive != nil {
+				s.activeLive.stats.lastClientEvent = "client_error"
+				s.activeLive.stats.lastClientAt = now
+			}
+			s.mu.Unlock()
 			where, _ := event["where"].(string)
 			name, _ := event["name"].(string)
 			message, _ := event["message"].(string)
 			ua, _ := event["ua"].(string)
 			slog.Warn("Voice client error",
-				"session_id", s.cfg.SessionID,
+				"session_id", redactedSession,
 				"user", redactedUser,
 				"where", SanitizeClientErrorField(where, 100),
 				"name", SanitizeClientErrorField(name, 100),
@@ -434,11 +559,13 @@ type liveAttemptResult struct {
 	goAway        bool
 	latestHandle  string
 	readyAt       time.Time
+	stats         attemptStats
 	err           error
 }
 
 func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 	redactedUser := RedactUserID(s.cfg.UserID)
+	redactedSession := RedactUserID(s.cfg.SessionID)
 
 	var resumeHandle string
 	if s.cfg.HandleStore != nil {
@@ -462,13 +589,24 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 		}
 
 		closeCode := extractCloseCode(res.err)
+		msSinceLast := int64(-1)
+		if !res.stats.lastClientAt.IsZero() {
+			msSinceLast = time.Since(res.stats.lastClientAt).Milliseconds()
+		}
 		slog.Info("Voice Live session ended",
-			"session_id", s.cfg.SessionID,
+			"session_id", redactedSession,
 			"user", redactedUser,
 			"setup_complete", res.setupComplete,
 			"goaway", res.goAway,
 			"close_code", closeCode,
 			"lifetime", lifetime.Round(time.Millisecond).String(),
+			"audio_chunks_sent", res.stats.audioChunksSent,
+			"activity_starts", res.stats.activityStarts,
+			"activity_ends", res.stats.activityEnds,
+			"texts_sent", res.stats.textsSent,
+			"too_short_drops", res.stats.tooShortDrops,
+			"last_client_event", res.stats.lastClientEvent,
+			"ms_since_last_client_event", msSinceLast,
 		)
 
 		// If the session context was cancelled (e.g., browser disconnected), shut down cleanly.
@@ -490,7 +628,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 				consecutiveQuickFailures++
 				if consecutiveQuickFailures > s.cfg.MaxQuickRecoveries {
 					slog.Error("Voice Live exceeded max quick recoveries after rapid GoAway; closing with fatal error",
-						"session_id", s.cfg.SessionID,
+						"session_id", redactedSession,
 						"user", redactedUser,
 						"failures", consecutiveQuickFailures,
 					)
@@ -539,7 +677,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 		if !res.setupComplete && usedHandle != "" && !retriedWithoutHandle {
 			retriedWithoutHandle = true
 			slog.Warn("Voice Live connect-with-handle failed; retrying once without handle",
-				"session_id", s.cfg.SessionID,
+				"session_id", redactedSession,
 				"user", redactedUser,
 				"error", SanitizeError(res.err, s.cfg.APIKey),
 			)
@@ -555,7 +693,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 
 		if consecutiveQuickFailures > s.cfg.MaxQuickRecoveries {
 			slog.Error("Voice Live exceeded max quick recoveries; closing with fatal error",
-				"session_id", s.cfg.SessionID,
+				"session_id", redactedSession,
 				"user", redactedUser,
 				"failures", consecutiveQuickFailures,
 				"error", SanitizeError(res.err, s.cfg.APIKey),
@@ -586,7 +724,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 	}
 }
 
-func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, resumeHandle string) liveAttemptResult {
+func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, resumeHandle string) (res liveAttemptResult) {
 	liveCtx, liveCancel := context.WithCancel(ctx)
 	defer liveCancel()
 
@@ -594,7 +732,7 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 	if err != nil {
 		safeErr := SanitizeError(err, s.cfg.APIKey)
 		slog.Error("Voice WS failed to connect to Gemini Live",
-			"session_id", s.cfg.SessionID,
+			"session_id", RedactUserID(s.cfg.SessionID),
 			"user", RedactUserID(s.cfg.UserID),
 			"url", SanitizeURL(s.cfg.LiveURL),
 			"error", safeErr,
@@ -630,7 +768,16 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 	}()
 
 	defer func() {
-		s.clearActiveLive()
+		s.mu.Lock()
+		res.stats = lc.stats
+		s.activeLive = nil
+		s.pttPressing = false
+		s.activityStarted = false
+		s.pttAudioBuf = nil
+		s.pttAudioBufBytes = 0
+		s.modelTurnActive = false
+		s.interrupted = false
+		s.mu.Unlock()
 		liveCancel()
 		geminiWriter.CloseAndWait()
 		closeWG.Wait()
@@ -652,7 +799,6 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 	_ = geminiWS.SetReadDeadline(time.Now().Add(s.cfg.SetupTimeout))
 
 	var (
-		res             liveAttemptResult
 		aiTextAccum     []string
 		userTextAccum   []string
 		turnInterrupted bool
@@ -712,6 +858,9 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 		if sc, ok := raw["serverContent"].(map[string]any); ok {
 			if modelTurn, ok := sc["modelTurn"].(map[string]any); ok {
 				if parts, ok := modelTurn["parts"].([]any); ok {
+					if len(parts) > 0 {
+						s.setModelTurnActive(true)
+					}
 					for _, p := range parts {
 						pm, ok := p.(map[string]any)
 						if !ok {
@@ -733,6 +882,7 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 			if outTrans, ok := sc["outputTranscription"].(map[string]any); ok {
 				t, _ := outTrans["text"].(string)
 				if t != "" {
+					s.setModelTurnActive(true)
 					aiTextAccum = append(aiTextAccum, t)
 					_ = browserWriter.SendJSON(ctx, map[string]string{
 						"type": "text_chunk",
@@ -754,12 +904,14 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 
 			if inter, _ := sc["interrupted"].(bool); inter {
 				turnInterrupted = true
+				s.setModelTurnActive(false)
 				_ = browserWriter.SendJSON(ctx, map[string]string{
 					"type": "interrupted",
 				})
 			}
 
 			if tc, _ := sc["turnComplete"].(bool); tc {
+				s.setModelTurnActive(false)
 				if turnInterrupted || s.consumeInterrupted() {
 					turnInterrupted = false
 					aiTextAccum = nil

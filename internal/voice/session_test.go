@@ -651,10 +651,12 @@ func TestNoAPIKeyInLogsOrErrors(t *testing.T) {
 		t.Fatalf("SanitizeError leaked secret key: %q", got)
 	}
 
-	// 2. Real session dial failure with API key in LiveURL must never log the key.
+	// 2. Real session dial failure with API key in LiveURL must never log the key,
+	// raw user ID, or raw session_id (URL path may carry a LINE user ID).
+	const rawSessionPathID = "U9876543210rawsessionpathid"
 	browserClient, browserServer := newBrowserPair(t)
 	sess := NewSession(browserServer, SessionConfig{
-		SessionID:          "s-nokey",
+		SessionID:          rawSessionPathID,
 		UserID:             "U-secret-user-1234567890",
 		LiveURL:            "ws://127.0.0.1:1/ws/live?key=" + secretKey,
 		APIKey:             secretKey,
@@ -675,6 +677,7 @@ func TestNoAPIKeyInLogsOrErrors(t *testing.T) {
 			break
 		}
 	}
+	_ = browserClient.Close()
 	<-done
 
 	logs := logBuf.String()
@@ -683,6 +686,9 @@ func TestNoAPIKeyInLogsOrErrors(t *testing.T) {
 	}
 	if strings.Contains(logs, "U-secret-user-1234567890") {
 		t.Fatalf("logs leaked raw user ID! logs:\n%s", logs)
+	}
+	if strings.Contains(logs, rawSessionPathID) {
+		t.Fatalf("logs leaked raw session_id path value! logs:\n%s", logs)
 	}
 }
 
@@ -1022,5 +1028,351 @@ func TestWriteFatalErrorAndClose_TimeoutWhenPeerSilent(t *testing.T) {
 	}
 	if elapsed > 1*time.Second {
 		t.Fatalf("server hung past GracefulCloseTimeout: %v", elapsed)
+	}
+}
+
+func TestSession_PTTShortPressDroppedAndSendsTooShort(t *testing.T) {
+	var receivedMu sync.Mutex
+	var received []map[string]any
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(data, &m) == nil {
+				receivedMu.Lock()
+				received = append(received, m)
+				receivedMu.Unlock()
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID: "s-ptt-short",
+		UserID:    "U-ptt-short",
+		LiveURL:   fg.wsURL,
+		Handsfree: false,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", msg, err)
+	}
+
+	// Short press: start -> 2000 bytes (< 9600 bytes / 300ms) -> end
+	_ = browserClient.WriteJSON(map[string]any{"type": "start_of_speech"})
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{0x01}, 2000))
+	_ = browserClient.WriteJSON(map[string]any{"type": "end_of_speech"})
+
+	tooShortMsg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil {
+		t.Fatalf("expected {type:too_short}, got err: %v", err)
+	}
+	if tooShortMsg["type"] != "too_short" {
+		t.Fatalf("expected type=too_short, got %+v", tooShortMsg)
+	}
+
+	// Give a small window to ensure nothing was sent to Gemini Live.
+	time.Sleep(50 * time.Millisecond)
+	receivedMu.Lock()
+	gotCount := len(received)
+	gotCopy := append([]map[string]any(nil), received...)
+	receivedMu.Unlock()
+	if gotCount != 0 {
+		t.Fatalf("short PTT press must NOT send anything to Gemini Live, got %d messages: %+v", gotCount, gotCopy)
+	}
+
+	_ = browserClient.Close()
+	cancel()
+	<-done
+}
+
+func TestSession_PTTLongPressFlushesBufferedThenStreamsAndEnds(t *testing.T) {
+	var receivedMu sync.Mutex
+	var received []map[string]any
+	gotAll := make(chan struct{}, 1)
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(data, &m) == nil {
+				receivedMu.Lock()
+				received = append(received, m)
+				n := len(received)
+				receivedMu.Unlock()
+				if n >= 5 {
+					select {
+					case gotAll <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID: "s-ptt-long",
+		UserID:    "U-ptt-long",
+		LiveURL:   fg.wsURL,
+		Handsfree: false,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", msg, err)
+	}
+
+	chunk1 := bytes.Repeat([]byte{0x11}, 5000) // buffered (< 9600)
+	chunk2 := bytes.Repeat([]byte{0x22}, 5000) // crosses 9600 -> flushes activityStart + chunk1 + chunk2
+	chunk3 := bytes.Repeat([]byte{0x33}, 1000) // streamed directly after threshold
+
+	_ = browserClient.WriteJSON(map[string]any{"type": "start_of_speech"})
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, chunk1)
+	time.Sleep(30 * time.Millisecond)
+
+	// Before reaching 9600 bytes, Gemini must NOT have received activityStart yet.
+	receivedMu.Lock()
+	preCount := len(received)
+	receivedMu.Unlock()
+	if preCount != 0 {
+		t.Fatalf("expected 0 messages before 9600-byte threshold, got %d", preCount)
+	}
+
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, chunk2)
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, chunk3)
+	_ = browserClient.WriteJSON(map[string]any{"type": "end_of_speech"})
+
+	select {
+	case <-gotAll:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long PTT sequence on fake Gemini")
+	}
+
+	receivedMu.Lock()
+	defer receivedMu.Unlock()
+	if len(received) != 5 {
+		t.Fatalf("expected 5 messages (activityStart, chunk1, chunk2, chunk3, activityEnd), got %d", len(received))
+	}
+	if _, ok := received[0]["realtimeInput"].(map[string]any)["activityStart"]; !ok {
+		t.Fatalf("msg[0] expected activityStart, got %+v", received[0])
+	}
+	for idx, wantBytes := range [][]byte{chunk1, chunk2, chunk3} {
+		audioObj, _ := received[idx+1]["realtimeInput"].(map[string]any)["audio"].(map[string]any)
+		if audioObj["data"] != base64.StdEncoding.EncodeToString(wantBytes) {
+			t.Fatalf("msg[%d] audio data mismatch", idx+1)
+		}
+	}
+	if _, ok := received[4]["realtimeInput"].(map[string]any)["activityEnd"]; !ok {
+		t.Fatalf("msg[4] expected activityEnd, got %+v", received[4])
+	}
+
+	_ = browserClient.Close()
+	cancel()
+	<-done
+}
+
+func TestSession_PTTBufferClearedOnSessionReset(t *testing.T) {
+	var conn2ReceivedMu sync.Mutex
+	var conn2Received []map[string]any
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		if connNum == 1 {
+			time.Sleep(60 * time.Millisecond)
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1007, "reset mid-buffer"))
+			return
+		}
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(data, &m) == nil {
+				conn2ReceivedMu.Lock()
+				conn2Received = append(conn2Received, m)
+				conn2ReceivedMu.Unlock()
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:       "s-ptt-reset",
+		UserID:          "U-ptt-reset",
+		LiveURL:         fg.wsURL,
+		Handsfree:       false,
+		RecoveryBackoff: 20 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg1, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg1["type"] != "ready" {
+		t.Fatalf("expected ready 1, got %+v err=%v", msg1, err)
+	}
+
+	// Start press and buffer 6000 bytes (< 9600) before session_reset hits.
+	_ = browserClient.WriteJSON(map[string]any{"type": "start_of_speech"})
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{0x44}, 6000))
+
+	msg2, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg2["type"] != "session_reset" {
+		t.Fatalf("expected session_reset, got %+v err=%v", msg2, err)
+	}
+	msg3, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg3["type"] != "ready" {
+		t.Fatalf("expected ready 2, got %+v err=%v", msg3, err)
+	}
+
+	// After reset, a new short press with 5000 bytes must NOT combine with the old 6000 bytes!
+	_ = browserClient.WriteJSON(map[string]any{"type": "start_of_speech"})
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{0x55}, 5000))
+	_ = browserClient.WriteJSON(map[string]any{"type": "end_of_speech"})
+
+	tsMsg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || tsMsg["type"] != "too_short" {
+		t.Fatalf("expected too_short after reset (old buffer must be cleared), got %+v err=%v", tsMsg, err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	conn2ReceivedMu.Lock()
+	n2 := len(conn2Received)
+	conn2ReceivedMu.Unlock()
+	if n2 != 0 {
+		t.Fatalf("conn2 must not receive buffered audio from before reset, got %d messages", n2)
+	}
+
+	_ = browserClient.Close()
+	cancel()
+	<-done
+}
+
+func TestSession_InterruptAfterTurnCompleteDoesNotSwallowNextTurn(t *testing.T) {
+	triggerTurn2 := make(chan struct{}, 1)
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		// Turn 1 completes immediately (while browser might still be playing audio).
+		_ = conn.WriteJSON(map[string]any{
+			"serverContent": map[string]any{
+				"inputTranscription":  map[string]any{"text": "第一輪問題"},
+				"outputTranscription": map[string]any{"text": "第一輪回答"},
+				"turnComplete":        true,
+			},
+		})
+		// Wait for test signal after client sends stale interrupt, then send Turn 2.
+		select {
+		case <-triggerTurn2:
+		case <-time.After(2 * time.Second):
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{
+			"serverContent": map[string]any{
+				"inputTranscription":  map[string]any{"text": "第二輪問題"},
+				"outputTranscription": map[string]any{"text": "第二輪回答"},
+				"turnComplete":        true,
+			},
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID: "s-stale-interrupt",
+		UserID:    "U-stale-interrupt",
+		LiveURL:   fg.wsURL,
+		Handsfree: true,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	// Drain until Turn 1 turn_complete.
+	sawTC1 := false
+	for i := 0; i < 6; i++ {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("read err before turn 1 complete: %v", err)
+		}
+		if msg["type"] == "turn_complete" {
+			sawTC1 = true
+			break
+		}
+	}
+	if !sawTC1 {
+		t.Fatal("did not receive turn 1 turn_complete")
+	}
+
+	// Browser sends interrupt AFTER turn 1 already completed (no active model turn).
+	_ = browserClient.WriteJSON(map[string]any{"type": "interrupt"})
+	time.Sleep(30 * time.Millisecond)
+
+	// Trigger Turn 2 from Gemini Live.
+	triggerTurn2 <- struct{}{}
+
+	sawTC2 := false
+	for i := 0; i < 6; i++ {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("read err waiting for turn 2 turn_complete: %v", err)
+		}
+		if msg["type"] == "turn_complete" {
+			sawTC2 = true
+			break
+		}
+	}
+	if !sawTC2 {
+		t.Fatal("turn 2 turn_complete was swallowed by stale interrupt from after turn 1")
+	}
+
+	_ = browserClient.Close()
+	cancel()
+	<-done
+
+	turns := sess.Turns()
+	if len(turns) != 2 {
+		t.Fatalf("expected 2 recorded turns, got %d: %+v", len(turns), turns)
+	}
+	if turns[1].UserSpeech != "第二輪問題" || turns[1].AIResponse != "第二輪回答" {
+		t.Fatalf("unexpected turn 2 recorded: %+v", turns[1])
 	}
 }
