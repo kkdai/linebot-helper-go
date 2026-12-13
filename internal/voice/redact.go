@@ -1,23 +1,19 @@
 package voice
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/kkdai/linebot-helper-go/internal/redact"
 )
 
 var sensitiveQueryParamRe = regexp.MustCompile(`(?i)([?&](?:key|api_key|token|id_token|access_token)=)([^&\s"']+)`)
 
 // RedactUserID returns a short stable hash representation of a user ID suitable for logs.
 func RedactUserID(userID string) string {
-	if userID == "" {
-		return "<empty>"
-	}
-	sum := sha256.Sum256([]byte(userID))
-	return "u:" + hex.EncodeToString(sum[:4])
+	return redact.UserID(userID)
 }
 
 // SanitizeURL redacts sensitive query parameters (such as ?key=...) from a URL string.

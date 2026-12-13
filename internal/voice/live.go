@@ -11,10 +11,11 @@ import (
 )
 
 const (
-	DefaultVoiceModel = "gemini-3.8-live"
-	DefaultVoiceName  = "Aoede"
-	VoiceResumeTTL    = 900 * time.Second
-	DelegateTimeout   = 2 * time.Minute
+	DefaultVoiceModel  = "gemini-3.8-live"
+	DefaultVoiceName   = "Aoede"
+	VoiceResumeTTL     = 900 * time.Second
+	DelegateTimeout    = 2 * time.Minute
+	DefaultToolTimeout = 15 * time.Second
 )
 
 // Turn represents one completed user-AI voice conversation turn.
@@ -180,6 +181,9 @@ func MakeToolHandler(
 	searchOverride func(ctx context.Context, lat, lng float64, placeType, customQuery string) map[string]any,
 ) ToolHandler {
 	return func(ctx context.Context, name string, args map[string]any) map[string]any {
+		toolCtx, cancel := context.WithTimeout(ctx, DefaultToolTimeout)
+		defer cancel()
+
 		switch name {
 		case "delegate_to_assistant":
 			reqStr, _ := args["request"].(string)
@@ -190,7 +194,7 @@ func MakeToolHandler(
 					"error_message": "目前無法轉交任務",
 				}
 			}
-			delegateFn(ctx, reqStr)
+			delegateFn(toolCtx, reqStr)
 			return map[string]any{
 				"status":  "accepted",
 				"message": "任務已受理，結果將推送到 LINE 聊天室",
@@ -210,9 +214,9 @@ func MakeToolHandler(
 			customQuery, _ := args["custom_query"].(string)
 
 			if searchOverride != nil {
-				return searchOverride(ctx, *lat, *lng, placeType, customQuery)
+				return searchOverride(toolCtx, *lat, *lng, placeType, customQuery)
 			}
-			res := ai.SearchNearbyPlaces(ctx, geminiClient, *lat, *lng, placeType, customQuery, "zh-TW")
+			res := ai.SearchNearbyPlaces(toolCtx, geminiClient, *lat, *lng, placeType, customQuery, "zh-TW")
 			if res.Status != "success" {
 				return map[string]any{
 					"status":        "error",

@@ -64,7 +64,7 @@ func NewServer(
 	batchSvc *services.BatchService,
 	orch *agents.Orchestrator,
 ) *Server {
-	return &Server{
+	srv := &Server{
 		Config:               cfg,
 		GeminiClient:         geminiClient,
 		LineClient:           lineClient,
@@ -83,6 +83,10 @@ func NewServer(
 		audioStore:           make(map[string]binaryEntry),
 		voiceResumeHandles:   make(map[string]resumeEntry),
 	}
+	if cfg != nil && !cfg.VoiceAllowUnauthenticated && len(configuredVoiceOrigins(cfg)) == 0 {
+		slog.Warn("Voice WS has no configured allowed origins (VOICE_ALLOWED_ORIGINS, APP_BASE_URL, or WEBHOOK_DOMAIN); browser upgrades will fail closed")
+	}
+	return srv
 }
 
 // Handler returns an http.Handler with all routes registered.
@@ -141,8 +145,6 @@ func (s *Server) handleHealthCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
-	s.setAppBaseURLIfEmpty(r)
-
 	sig := r.Header.Get("X-Line-Signature")
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -155,6 +157,8 @@ func (s *Server) handleWebhookCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"detail":"Invalid signature"}`, http.StatusBadRequest)
 		return
 	}
+
+	s.setAppBaseURLIfEmpty(r)
 
 	for _, ev := range events {
 		eventCopy := ev

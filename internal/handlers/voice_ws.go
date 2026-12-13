@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/kkdai/linebot-helper-go/internal/agents"
+	"github.com/kkdai/linebot-helper-go/internal/config"
 	"github.com/kkdai/linebot-helper-go/internal/voice"
 )
 
@@ -65,6 +67,27 @@ func normalizeOrigin(raw string) string {
 	return strings.ToLower(u.Scheme + "://" + u.Host)
 }
 
+func configuredVoiceOrigins(cfg *config.Config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var raw []string
+	raw = append(raw, cfg.VoiceAllowedOrigins...)
+	if cfg.AppBaseURL != "" {
+		raw = append(raw, cfg.AppBaseURL)
+	}
+	if cfg.WebhookDomain != "" {
+		raw = append(raw, cfg.WebhookDomain)
+	}
+	var out []string
+	for _, c := range raw {
+		if normalized := normalizeOrigin(c); normalized != "" {
+			out = append(out, normalized)
+		}
+	}
+	return out
+}
+
 func (s *Server) checkVoiceOrigin(r *http.Request) bool {
 	if s.Config != nil && s.Config.VoiceAllowUnauthenticated {
 		return true
@@ -74,14 +97,8 @@ func (s *Server) checkVoiceOrigin(r *http.Request) bool {
 		return false
 	}
 
-	candidates := []string{
-		s.getAppBaseURL(),
-	}
-	if s.Config != nil {
-		candidates = append(candidates, s.Config.AppBaseURL, s.Config.WebhookDomain)
-	}
-	for _, c := range candidates {
-		if allowed := normalizeOrigin(c); allowed != "" && allowed == origin {
+	for _, allowed := range configuredVoiceOrigins(s.Config) {
+		if allowed == origin {
 			return true
 		}
 	}
@@ -100,9 +117,14 @@ func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 	defer browserWS.Close()
 	slog.Info("Voice WS connected", "session_id", sessionID)
 
+	browserWS.SetReadLimit(voice.InitReadLimit)
 	_ = browserWS.SetReadDeadline(time.Now().Add(voiceInitTimeout))
 	_, initBytes, err := browserWS.ReadMessage()
 	if err != nil {
+		if errors.Is(err, websocket.ErrReadLimit) {
+			slog.Warn("Voice WS init frame exceeded read limit", "session_id", sessionID)
+			return
+		}
 		voice.WriteFatalErrorAndClose(browserWS, "初始化逾時")
 		return
 	}

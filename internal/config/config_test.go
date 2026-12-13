@@ -65,6 +65,7 @@ func TestLoadFromEnv_VoiceAuthConfig(t *testing.T) {
 	t.Setenv("ChannelAccessTokenHF", "hftok")
 	t.Setenv("LINE_LOGIN_CHANNEL_ID", "2000123456")
 	t.Setenv("VOICE_ALLOW_UNAUTHENTICATED", "true")
+	t.Setenv("VOICE_ALLOWED_ORIGINS", "https://a.example.com, https://b.example.com , ")
 	t.Setenv("APP_BASE_URL", "https://voice.example.com")
 
 	cfg, err := LoadFromEnv()
@@ -79,5 +80,8 @@ func TestLoadFromEnv_VoiceAuthConfig(t *testing.T) {
 	}
 	if cfg.AppBaseURL != "https://voice.example.com" {
 		t.Errorf("expected AppBaseURL=https://voice.example.com, got %q", cfg.AppBaseURL)
+	}
+	if len(cfg.VoiceAllowedOrigins) != 2 || cfg.VoiceAllowedOrigins[0] != "https://a.example.com" || cfg.VoiceAllowedOrigins[1] != "https://b.example.com" {
+		t.Errorf("unexpected VoiceAllowedOrigins: %+v", cfg.VoiceAllowedOrigins)
 	}
 }

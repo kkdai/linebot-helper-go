@@ -233,6 +233,151 @@ func TestSession_LongLivedResetsFailureCounter(t *testing.T) {
 	}
 }
 
+func TestSession_LiveCloseDuringSlowToolResetsPromptly(t *testing.T) {
+	toolCancelled := make(chan struct{}, 1)
+	toolHandler := func(ctx context.Context, name string, args map[string]any) map[string]any {
+		select {
+		case <-ctx.Done():
+			select {
+			case toolCancelled <- struct{}{}:
+			default:
+			}
+			return map[string]any{"status": "cancelled"}
+		case <-time.After(3 * time.Second):
+			return map[string]any{"status": "slow_done"}
+		}
+	}
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		if connNum == 1 {
+			_ = conn.WriteJSON(map[string]any{
+				"toolCall": map[string]any{
+					"functionCalls": []map[string]any{
+						{"id": "fc-slow", "name": "slow_tool", "args": map[string]any{}},
+					},
+				},
+			})
+			time.Sleep(20 * time.Millisecond)
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "upstream died during tool"))
+			return
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:       "s-tool-close",
+		UserID:          "U-tool-close",
+		LiveURL:         fg.wsURL,
+		Handsfree:       true,
+		ToolHandler:     toolHandler,
+		RecoveryBackoff: 50 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg1, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg1["type"] != "ready" {
+		t.Fatalf("expected initial ready, got %+v err=%v", msg1, err)
+	}
+
+	start := time.Now()
+	msg2, err := readJSON(t, browserClient, 500*time.Millisecond)
+	elapsed := time.Since(start)
+	if err != nil || msg2["type"] != "session_reset" {
+		t.Fatalf("expected prompt session_reset during slow tool (<500ms), got msg=%+v err=%v elapsed=%v", msg2, err, elapsed)
+	}
+
+	select {
+	case <-toolCancelled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected in-flight tool ctx to be cancelled when Live closed")
+	}
+
+	msg3, err := readJSON(t, browserClient, 1*time.Second)
+	if err != nil || msg3["type"] != "ready" {
+		t.Fatalf("expected second ready after recovery, got %+v err=%v", msg3, err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit on cancel")
+	}
+}
+
+func TestSession_HugeBrowserFrameRejectedWith1009(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID: "s-huge-frame",
+		UserID:    "U-huge-frame",
+		LiveURL:   fg.wsURL,
+		Handsfree: true,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", msg, err)
+	}
+
+	// Send > 1MiB binary frame (1.5MiB)
+	hugePayload := bytes.Repeat([]byte{0x55}, 1536*1024)
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, hugePayload)
+
+	_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, readErr := browserClient.ReadMessage()
+	if !websocket.IsCloseError(readErr, websocket.CloseMessageTooBig) {
+		t.Fatalf("expected WebSocket close 1009 (MessageTooBig), got %v", readErr)
+	}
+
+	_ = browserClient.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit after oversized browser frame")
+	}
+
+	leakDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline+2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after huge browser frame: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+}
+
 func TestSession_ConnectWithHandleRetriesOnceWithoutHandle(t *testing.T) {
 	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
 		if connNum == 1 {

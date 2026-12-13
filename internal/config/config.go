@@ -32,6 +32,7 @@ type Config struct {
 	LiffID                    string
 	LineLoginChannelID        string
 	VoiceAllowUnauthenticated bool
+	VoiceAllowedOrigins       []string
 	AppBaseURL                string
 	WebhookSigningSecret      string
 	WebhookDomain             string
@@ -92,6 +93,7 @@ func LoadFromEnv() (*Config, error) {
 		LiffID:                    os.Getenv("LIFF_ID"),
 		LineLoginChannelID:        os.Getenv("LINE_LOGIN_CHANNEL_ID"),
 		VoiceAllowUnauthenticated: envBoolOrDefault("VOICE_ALLOW_UNAUTHENTICATED", false),
+		VoiceAllowedOrigins:       envCSV("VOICE_ALLOWED_ORIGINS"),
 		AppBaseURL:                os.Getenv("APP_BASE_URL"),
 		WebhookSigningSecret:      os.Getenv("WEBHOOK_SIGNING_SECRET"),
 		WebhookDomain:             os.Getenv("WEBHOOK_DOMAIN"),
@@ -138,4 +140,18 @@ func envBoolOrDefault(key string, def bool) bool {
 		return strings.EqualFold(v, "true") || v == "1"
 	}
 	return def
+}
+
+func envCSV(key string) []string {
+	v := os.Getenv(key)
+	if v == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

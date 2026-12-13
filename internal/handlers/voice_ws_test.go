@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -634,4 +635,202 @@ func TestVoiceWS_VerifiedIDTokenUsesSubAndRejectsInvalidToken(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatal("expected LINE summary push to verified sub U-real-verified")
+}
+
+func TestVoiceWS_OriginNotPoisonedViaWebhook(t *testing.T) {
+	srv, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	// Ensure no configured origins and unauthenticated mode is off.
+	srv.Config.VoiceAllowUnauthenticated = false
+	srv.Config.WebhookDomain = ""
+	srv.Config.AppBaseURL = ""
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unsigned webhook with spoofed X-Forwarded-Host must NOT populate appBaseURL.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/", strings.NewReader(`{"events":[]}`))
+	req.Header.Set("X-Line-Signature", "invalid-sig")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "evil.example.com")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("webhook request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid signature, got %d", resp.StatusCode)
+	}
+	if got := srv.getAppBaseURL(); got != "" {
+		t.Fatalf("unsigned webhook poisoned appBaseURL to %q", got)
+	}
+
+	// 2. Even if appBaseURL is auto-detected from a valid webhook, checkVoiceOrigin must NOT trust it.
+	validBody := []byte(`{"events":[]}`)
+	validReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/", strings.NewReader(string(validBody)))
+	validReq.Header.Set("X-Line-Signature", signBody(srv.Config.ChannelSecret, validBody))
+	validReq.Header.Set("X-Forwarded-Proto", "https")
+	validReq.Header.Set("X-Forwarded-Host", "canary.example.com")
+	validResp, err := http.DefaultClient.Do(validReq)
+	if err != nil {
+		t.Fatalf("valid webhook failed: %v", err)
+	}
+	validResp.Body.Close()
+
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, wsResp, err := websocket.DefaultDialer.Dial(wsBase+"/ws/voice/origin-poison", http.Header{
+		"Origin": []string{"https://canary.example.com"},
+	})
+	if err == nil {
+		conn.Close()
+		t.Fatal("expected 403 when only auto-detected appBaseURL matches (no configured origin)")
+	}
+	if wsResp == nil || wsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden, got resp=%v err=%v", wsResp, err)
+	}
+}
+
+func TestVoiceWS_HugeInitFrameRejectedWith1009(t *testing.T) {
+	srv, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	fakeGemini := newFakeGeminiLiveServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	srv.GeminiLiveURL = fakeGemini.wsURL
+	srv.Config.VoiceAllowUnauthenticated = true
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/voice/huge-init"
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	// Send > 64KiB init frame (128KiB)
+	hugeInit := `{"type":"init","user_id":"` + strings.Repeat("A", 128*1024) + `"}`
+	_ = conn.WriteMessage(websocket.TextMessage, []byte(hugeInit))
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, readErr := conn.ReadMessage()
+	if !websocket.IsCloseError(readErr, websocket.CloseMessageTooBig) {
+		t.Fatalf("expected WebSocket close 1009 (MessageTooBig), got %v", readErr)
+	}
+	if fakeGemini.connCount() != 0 {
+		t.Fatalf("expected Gemini never dialed on oversized init, got %d", fakeGemini.connCount())
+	}
+}
+
+func TestVoiceWS_DelegateLogsNoRawUserID(t *testing.T) {
+	const rawUserID = "U-verified-secret-987654321"
+
+	var logBuf strings.Builder
+	var logMu sync.Mutex
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, b: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	srv, lineCalls, lineMu, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	verifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sub": rawUserID})
+	}))
+	defer verifySrv.Close()
+
+	oldVerifyURL := lineIDTokenVerifyURL
+	lineIDTokenVerifyURL = verifySrv.URL
+	t.Cleanup(func() { lineIDTokenVerifyURL = oldVerifyURL })
+
+	fakeGemini := newFakeGeminiLiveServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		_ = conn.WriteJSON(map[string]any{
+			"toolCall": map[string]any{
+				"functionCalls": []map[string]any{
+					{
+						"id":   "fc-del-1",
+						"name": "delegate_to_assistant",
+						"args": map[string]any{"request": "幫我回答今天天氣"},
+					},
+				},
+			},
+		})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	srv.GeminiLiveURL = fakeGemini.wsURL
+	srv.Config.LineLoginChannelID = "chan-1"
+	srv.Config.WebhookDomain = "app.example.com"
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/voice/delegate-log"
+
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://app.example.com"}})
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	_ = conn.WriteJSON(map[string]any{
+		"type":      "init",
+		"user_id":   "U-client-ignored",
+		"id_token":  "tok-1",
+		"handsfree": true,
+	})
+	msg, err := readJSONWithTimeout(t, conn, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		conn.Close()
+		t.Fatalf("expected ready, got %+v err=%v", msg, err)
+	}
+
+	// Wait for delegate task to finish and push to LINE.
+	deadline := time.Now().Add(3 * time.Second)
+	pushed := false
+	for time.Now().Before(deadline) {
+		lineMu.Lock()
+		for _, c := range *lineCalls {
+			if c.Path == "/v2/bot/message/push" {
+				pushed = true
+				break
+			}
+		}
+		lineMu.Unlock()
+		if pushed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = conn.Close()
+	if !pushed {
+		t.Fatal("timed out waiting for delegated task push to LINE")
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logs, rawUserID) {
+		t.Fatalf("logs leaked raw verified user ID %q!\nlogs:\n%s", rawUserID, logs)
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	b  *strings.Builder
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
 }

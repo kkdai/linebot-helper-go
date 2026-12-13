@@ -22,6 +22,10 @@ const (
 	DefaultLongLivedThreshold = 30 * time.Second
 	DefaultMaxQuickRecoveries = 3
 	DefaultSendBuffer         = 64
+
+	InitReadLimit    int64 = 64 * 1024        // 64 KiB before init/auth
+	BrowserReadLimit int64 = 1 * 1024 * 1024  // 1 MiB after init
+	LiveReadLimit    int64 = 16 * 1024 * 1024 // 16 MiB from Gemini Live
 )
 
 // ResumeHandleStore persists Gemini Live session resumption handles per user.
@@ -156,6 +160,7 @@ type liveConn struct {
 type Session struct {
 	browserWS *websocket.Conn
 	cfg       SessionConfig
+	toolWG    sync.WaitGroup
 
 	mu           sync.Mutex
 	activeLive   *liveConn
@@ -235,7 +240,8 @@ func (s *Session) Run(ctx context.Context) error {
 		},
 	)
 
-	// Configure liveness pong deadline for browserWS.
+	// Configure read limit and liveness pong deadline for browserWS.
+	s.browserWS.SetReadLimit(BrowserReadLimit)
 	_ = s.browserWS.SetReadDeadline(time.Now().Add(s.cfg.PongWait))
 	s.browserWS.SetPongHandler(func(string) error {
 		return s.browserWS.SetReadDeadline(time.Now().Add(s.cfg.PongWait))
@@ -269,6 +275,7 @@ func (s *Session) Run(ctx context.Context) error {
 
 	wg.Wait()
 	cancel()
+	s.toolWG.Wait()
 	browserWriter.CloseAndWait()
 	closeWatcherWG.Wait()
 	return nil
@@ -279,6 +286,10 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 	for {
 		msgType, data, err := s.browserWS.ReadMessage()
 		if err != nil {
+			if errors.Is(err, websocket.ErrReadLimit) {
+				slog.Warn("Voice browser frame exceeded read limit", "session_id", s.cfg.SessionID, "user", redactedUser, "close_code", websocket.CloseMessageTooBig)
+				return
+			}
 			if ctx.Err() == nil {
 				slog.Info("Voice browser disconnected", "session_id", s.cfg.SessionID, "user", redactedUser, "close_code", extractCloseCode(err))
 			}
@@ -561,6 +572,7 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 		)
 		return liveAttemptResult{err: safeErr}
 	}
+	geminiWS.SetReadLimit(LiveReadLimit)
 
 	geminiWriter := newWSWriter(
 		geminiWS,
@@ -741,33 +753,46 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 			}
 		}
 
-		// 4. ToolCall — responses sent through geminiWriter (single-writer guarantee).
+		// 4. ToolCall — executed asynchronously in a tracked goroutine so Live close/GoAway
+		// is observed immediately without waiting for slow tools; responses sent through geminiWriter.
 		if tc, ok := raw["toolCall"].(map[string]any); ok && s.cfg.ToolHandler != nil {
 			if fcs, ok := tc["functionCalls"].([]any); ok && len(fcs) > 0 {
-				var funcResponses []map[string]any
-				for _, item := range fcs {
-					fc, ok := item.(map[string]any)
-					if !ok {
-						continue
+				callsCopy := make([]any, len(fcs))
+				copy(callsCopy, fcs)
+				s.toolWG.Add(1)
+				go func(calls []any) {
+					defer s.toolWG.Done()
+					var funcResponses []map[string]any
+					for _, item := range calls {
+						if liveCtx.Err() != nil {
+							return
+						}
+						fc, ok := item.(map[string]any)
+						if !ok {
+							continue
+						}
+						id, _ := fc["id"].(string)
+						name, _ := fc["name"].(string)
+						args, _ := fc["args"].(map[string]any)
+						if args == nil {
+							args = map[string]any{}
+						}
+						toolRes := s.cfg.ToolHandler(liveCtx, name, args)
+						funcResponses = append(funcResponses, map[string]any{
+							"id":       id,
+							"name":     name,
+							"response": toolRes,
+						})
 					}
-					id, _ := fc["id"].(string)
-					name, _ := fc["name"].(string)
-					args, _ := fc["args"].(map[string]any)
-					if args == nil {
-						args = map[string]any{}
+					if liveCtx.Err() != nil || len(funcResponses) == 0 {
+						return
 					}
-					toolRes := s.cfg.ToolHandler(liveCtx, name, args)
-					funcResponses = append(funcResponses, map[string]any{
-						"id":       id,
-						"name":     name,
-						"response": toolRes,
+					_ = geminiWriter.SendJSON(liveCtx, map[string]any{
+						"toolResponse": map[string]any{
+							"functionResponses": funcResponses,
+						},
 					})
-				}
-				_ = geminiWriter.SendJSON(liveCtx, map[string]any{
-					"toolResponse": map[string]any{
-						"functionResponses": funcResponses,
-					},
-				})
+				}(callsCopy)
 			}
 		}
 	}

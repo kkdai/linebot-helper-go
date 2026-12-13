@@ -12,7 +12,7 @@ Run `./scripts/check.sh` (same command as CI).
 | No bare `http.Client` for user URLs in `internal/loader` | `internal/loader/guard_test.go` |
 | User-URL fetches go through `loader.ValidateURL` + `NewSafeHTTPClient` | `internal/loader/guard_test.go` + `internal/loader/ssrf_test.go` |
 | Single writer goroutine per WebSocket in `internal/voice` and `internal/handlers/voice_ws.go` | `internal/voice/guard_test.go` |
-| No Gemini API key or raw user IDs in voice logs or errors | `internal/voice/session_test.go` (`TestNoAPIKeyInLogsOrErrors`) |
+| No Gemini API key or raw user IDs in voice or agents logs/errors | `internal/voice/session_test.go` (`TestNoAPIKeyInLogsOrErrors`) + `internal/agents/guard_test.go` |
 | All tests pass with `-race` | `scripts/check.sh` step 6 |
 
 ## Repo Facts
