@@ -8,6 +8,7 @@ import {
   computeBackoffMs,
   createInitialState,
   canStreamAudio,
+  micConstraints,
   transition,
 } from './state.js';
 
@@ -941,4 +942,43 @@ test('handsfree: turn_complete waits for PLAYBACK_DRAINED or SPEAKING_WATCHDOG t
   r2 = step(r2.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
   r2 = step(r2.state, { type: 'SPEAKING_WATCHDOG', turnId: r2.state.turnId });
   assert.equal(r2.state.phase, PHASE.RECORDING);
+});
+
+test('micConstraints disables autoGainControl in handsfree and keeps it enabled in PTT', () => {
+  const hf = micConstraints(true);
+  assert.deepEqual(hf, {
+    audio: {
+      sampleRate: 16000,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: false,
+    },
+    video: false,
+  });
+
+  const ptt = micConstraints(false);
+  assert.deepEqual(ptt, {
+    audio: {
+      sampleRate: 16000,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true,
+    },
+    video: false,
+  });
+});
+
+test('TOGGLE_HANDSFREE releases previous mic and acquires fresh mic with updated handsfree flag', () => {
+  const { state: readyPtt } = connectToReady(createInitialState({ handsfree: false }));
+  let r = step(readyPtt, { type: 'PTT_START' });
+  assert.ok(hasEffect(r.effects, 'acquire_mic', (e) => e.handsfree === false));
+
+  // Switch to handsfree: must release old mic, reconnect, then acquire fresh mic with handsfree=true
+  r = step(r.state, { type: 'TOGGLE_HANDSFREE', now: 2000 });
+  assert.ok(hasEffect(r.effects, 'release_mic'));
+  const newConnId = r.state.connectionId;
+
+  r = step(r.state, { type: 'WS_OPEN', connectionId: newConnId, now: 2050 });
+  r = step(r.state, { type: 'SERVER_READY', connectionId: newConnId, now: 2100 });
+  assert.ok(hasEffect(r.effects, 'acquire_mic', (e) => e.handsfree === true));
 });
