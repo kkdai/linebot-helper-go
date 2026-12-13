@@ -141,7 +141,7 @@ func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 		VADSensitivity string   `json:"vad_sensitivity"`
 	}
 	if err := json.Unmarshal(initBytes, &initData); err != nil || initData.Type != "init" {
-		voice.WriteFatalErrorAndClose(browserWS, "無效的初始化訊息")
+		voice.WriteFatalErrorWithCodeAndClose(browserWS, "bad_init", "無效的初始化訊息")
 		return
 	}
 
@@ -163,8 +163,8 @@ func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 		}
 		verifiedSub, err := voice.VerifyLineIDToken(r.Context(), nil, lineIDTokenVerifyURL, initData.IDToken, channelID)
 		if err != nil {
-			slog.Warn("Voice WS auth failed", "session_id", redactedSession, "error", err)
-			voice.WriteFatalErrorAndClose(browserWS, "身份驗證失敗")
+			slog.Warn("Voice WS auth failed", "session_id", redactedSession, "reason", voice.AuthFailureReason(err), "error", err)
+			voice.WriteFatalErrorWithCodeAndClose(browserWS, "auth_failed", "身份驗證失敗")
 			return
 		}
 		userID = verifiedSub

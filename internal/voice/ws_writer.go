@@ -206,14 +206,25 @@ func (w *wsWriter) CloseAndWait() {
 // on a newly upgraded WebSocket before a Session has started, then drains incoming frames
 // up to GracefulCloseTimeout until the peer completes the RFC 6455 closing handshake.
 func WriteFatalErrorAndClose(conn *websocket.Conn, message string) {
+	WriteFatalErrorWithCodeAndClose(conn, "", message)
+}
+
+// WriteFatalErrorWithCodeAndClose sends a fatal protocol error JSON frame with an optional
+// machine-readable code and a 1008 close frame, then drains incoming frames up to
+// GracefulCloseTimeout until the peer completes the RFC 6455 closing handshake.
+func WriteFatalErrorWithCodeAndClose(conn *websocket.Conn, code, message string) {
 	if conn == nil {
 		return
 	}
-	payload, err := json.Marshal(map[string]any{
+	body := map[string]any{
 		"type":    "error",
 		"message": message,
 		"fatal":   true,
-	})
+	}
+	if code != "" {
+		body["code"] = code
+	}
+	payload, err := json.Marshal(body)
 	if err == nil {
 		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		_ = conn.WriteMessage(websocket.TextMessage, payload)
