@@ -14,7 +14,9 @@ Compatible with today's message names; additions are marked NEW. All text frames
 - NEW `{"type":"ready"}`: sent after init is accepted AND the Gemini Live setup completed. The client must not start streaming mic audio before it. Also sent again after every `session_reset` once the new Live session is ready.
 - `{"type":"text_chunk","text":string}`, `{"type":"user_transcript","text":string}` (cumulative), `{"type":"interrupted"}`, `{"type":"turn_complete"}`, `{"type":"too_short"}` (PTT press released before reaching the 300 ms / 9600-byte minimum speech threshold; nothing was sent to Gemini Live).
 - NEW `{"type":"session_reset","reason":"goaway"|"upstream_failure"}`: the Live session was replaced. The client releases the mic and clears turn state, then waits for `ready`; in handsfree mode it restarts recording after `ready`, in PTT it waits for the next press. The client never sends `end_of_speech` for an activity that began before the reset.
-- `{"type":"error","message":string,"fatal":bool}`: `fatal:true` means the server closes the socket after it and the client must not auto-reconnect more than the bounded policy; `fatal:false` is informational. NEW field `fatal`.
+- `{"type":"error","message":string,"fatal":bool,"code"?:string}`: `fatal:true` means the server closes the socket after it and the client must not auto-reconnect more than the bounded policy; `fatal:false` is informational. NEW fields `fatal` and optional machine-readable `code`:
+  - `code: "auth_failed"`: ID token missing, malformed, expired, audience-mismatched, or rejected by LINE verify. The client should refresh the LIFF ID token (re-login if needed) and reconnect once; if it still fails, surface the error and stop.
+  - `code: "bad_init"`: invalid or malformed `init` frame.
 
 ## Liveness
 - Server sends WebSocket ping every 20 s and requires a pong within 60 s, else closes. The client uses browser-native pong (nothing to implement).

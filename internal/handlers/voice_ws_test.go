@@ -829,6 +829,108 @@ func TestVoiceWS_DelegateLogsNoRawUserID(t *testing.T) {
 	}
 }
 
+func TestVoiceWS_AuthFailedCodeExpiredAndMissingToken(t *testing.T) {
+	const expiredToken = "eyJ.EXPIRED_SECRET_TOKEN_12345.sig"
+
+	var logBuf strings.Builder
+	var logMu sync.Mutex
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{mu: &logMu, b: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	srv, _, _, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	verifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request","error_description":"IdToken expired."}`))
+	}))
+	defer verifySrv.Close()
+
+	oldVerifyURL := lineIDTokenVerifyURL
+	lineIDTokenVerifyURL = verifySrv.URL
+	t.Cleanup(func() { lineIDTokenVerifyURL = oldVerifyURL })
+
+	srv.Config.LineLoginChannelID = "chan-exp-1"
+	srv.Config.VoiceAllowedOrigins = []string{"https://app.example.com"}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+	goodOrigin := http.Header{"Origin": []string{"https://app.example.com"}}
+
+	// 1. Expired ID token -> {type:error, fatal:true, code:auth_failed, message:身份驗證失敗} + 1008 close
+	conn1, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/voice/auth-exp-1", goodOrigin)
+	if err != nil {
+		t.Fatalf("dial 1 failed: %v", err)
+	}
+	_ = conn1.WriteJSON(map[string]any{
+		"type":      "init",
+		"user_id":   "U-ignored-1",
+		"id_token":  expiredToken,
+		"handsfree": false,
+	})
+	msg1, err := readJSONWithTimeout(t, conn1, 2*time.Second)
+	if err != nil {
+		conn1.Close()
+		t.Fatalf("read error JSON 1 failed: %v", err)
+	}
+	if msg1["type"] != "error" || msg1["fatal"] != true || msg1["code"] != "auth_failed" || msg1["message"] != "身份驗證失敗" {
+		conn1.Close()
+		t.Fatalf("unexpected error JSON for expired token: %+v", msg1)
+	}
+	_ = conn1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr1 := conn1.ReadMessage()
+	conn1.Close()
+	if !websocket.IsCloseError(closeErr1, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected 1008 close for expired token, got %v", closeErr1)
+	}
+
+	// 2. Missing ID token -> also code:auth_failed + 1008 close
+	conn2, _, err := websocket.DefaultDialer.Dial(wsBase+"/ws/voice/auth-missing-2", goodOrigin)
+	if err != nil {
+		t.Fatalf("dial 2 failed: %v", err)
+	}
+	_ = conn2.WriteJSON(map[string]any{
+		"type":      "init",
+		"user_id":   "U-ignored-2",
+		"id_token":  "",
+		"handsfree": false,
+	})
+	msg2, err := readJSONWithTimeout(t, conn2, 2*time.Second)
+	if err != nil {
+		conn2.Close()
+		t.Fatalf("read error JSON 2 failed: %v", err)
+	}
+	if msg2["type"] != "error" || msg2["fatal"] != true || msg2["code"] != "auth_failed" || msg2["message"] != "身份驗證失敗" {
+		conn2.Close()
+		t.Fatalf("unexpected error JSON for missing token: %+v", msg2)
+	}
+	_ = conn2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr2 := conn2.ReadMessage()
+	conn2.Close()
+	if !websocket.IsCloseError(closeErr2, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected 1008 close for missing token, got %v", closeErr2)
+	}
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+
+	if !strings.Contains(logs, "reason=expired") {
+		t.Errorf("expected logs to contain reason=expired, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "reason=invalid") {
+		t.Errorf("expected logs to contain reason=invalid for missing token, got:\n%s", logs)
+	}
+	if strings.Contains(logs, expiredToken) {
+		t.Errorf("logs leaked id_token!\nlogs:\n%s", logs)
+	}
+	if strings.Contains(logs, "U-ignored-1") || strings.Contains(logs, "U-ignored-2") {
+		t.Errorf("logs leaked user_id!\nlogs:\n%s", logs)
+	}
+}
+
 type lockedWriter struct {
 	mu *sync.Mutex
 	b  *strings.Builder
