@@ -43,6 +43,46 @@ func TestBuildLiveSetupMessageAndSystemInstruction(t *testing.T) {
 	}
 }
 
+func TestBuildLiveSetupMessage_HandsfreeVADAndPTT(t *testing.T) {
+	inst := BuildSystemInstruction(nil, nil)
+
+	// 1. PTT: disabled=true and no other fields
+	msgPTT := BuildLiveSetupMessage("", inst, false, nil, "", "")
+	aadPTT := msgPTT["setup"].(map[string]any)["realtimeInputConfig"].(map[string]any)["automaticActivityDetection"].(map[string]any)
+	if len(aadPTT) != 1 || aadPTT["disabled"] != true {
+		t.Errorf("PTT automaticActivityDetection must be {disabled:true} only, got %+v", aadPTT)
+	}
+
+	// 2. Handsfree default: explicit HIGH/HIGH + 200ms prefix + 800ms silence
+	msgHFDef := BuildLiveSetupMessage("", inst, true, nil, "", "")
+	ricDef, ok := msgHFDef["setup"].(map[string]any)["realtimeInputConfig"].(map[string]any)
+	if !ok {
+		t.Fatalf("handsfree default must include realtimeInputConfig")
+	}
+	aadDef, ok := ricDef["automaticActivityDetection"].(map[string]any)
+	if !ok {
+		t.Fatalf("handsfree default must include automaticActivityDetection")
+	}
+	if len(aadDef) != 4 ||
+		aadDef["startOfSpeechSensitivity"] != "START_SENSITIVITY_HIGH" ||
+		aadDef["endOfSpeechSensitivity"] != "END_SENSITIVITY_HIGH" ||
+		aadDef["prefixPaddingMs"] != 200 ||
+		aadDef["silenceDurationMs"] != 800 {
+		t.Errorf("unexpected handsfree default automaticActivityDetection: %+v", aadDef)
+	}
+
+	// 3. Handsfree low (noisy environment): LOW start, HIGH end, 300ms prefix, 800ms silence
+	msgHFLow := BuildLiveSetupMessage("", inst, true, nil, "", "low")
+	aadLow := msgHFLow["setup"].(map[string]any)["realtimeInputConfig"].(map[string]any)["automaticActivityDetection"].(map[string]any)
+	if len(aadLow) != 4 ||
+		aadLow["startOfSpeechSensitivity"] != "START_SENSITIVITY_LOW" ||
+		aadLow["endOfSpeechSensitivity"] != "END_SENSITIVITY_HIGH" ||
+		aadLow["prefixPaddingMs"] != 300 ||
+		aadLow["silenceDurationMs"] != 800 {
+		t.Errorf("unexpected handsfree low automaticActivityDetection: %+v", aadLow)
+	}
+}
+
 func TestFormatSessionSummary(t *testing.T) {
 	if s := FormatSessionSummary(nil); s != "" {
 		t.Errorf("expected empty summary for nil turns, got %q", s)

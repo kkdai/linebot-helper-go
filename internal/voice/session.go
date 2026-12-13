@@ -622,6 +622,10 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 	if vadSens == "" {
 		vadSens = "default"
 	}
+	silenceDurationMs := 0
+	if s.cfg.Handsfree {
+		silenceDurationMs = HandsfreeSilenceDurationMs
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -648,6 +652,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 			"user", redactedUser,
 			"handsfree", s.cfg.Handsfree,
 			"vad_sensitivity", vadSens,
+			"silence_duration_ms", silenceDurationMs,
 			"setup_complete", res.setupComplete,
 			"goaway", res.goAway,
 			"close_code", closeCode,

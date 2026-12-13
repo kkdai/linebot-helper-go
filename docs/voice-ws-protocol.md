@@ -23,6 +23,7 @@ Compatible with today's message names; additions are marked NEW. All text frames
 ## Server guarantees (tested)
 - One writer per Gemini socket and one writer per browser socket. One reader per socket for the whole session lifetime, across Live reconnects.
 - PTT activity state machine: audio outside an open activity is dropped; duplicate start and orphan end are ignored; `start_of_speech` buffers audio until at least 300 ms (9600 bytes) of PCM16 16 kHz mono audio accumulates before emitting `activityStart` + buffered audio (preventing empty-turn 1007 errors); releasing before the threshold drops the buffer and sends `{"type":"too_short"}`; state and buffer reset on every new Live session.
+- Handsfree automatic VAD (`realtimeInputConfig.automaticActivityDetection`): always sent explicitly. Default uses `START_SENSITIVITY_HIGH`, `END_SENSITIVITY_HIGH`, `prefixPaddingMs: 200`, `silenceDurationMs: 800`. `vad_sensitivity: "low"` (noisy environment) lowers only `startOfSpeechSensitivity` to `START_SENSITIVITY_LOW` with `prefixPaddingMs: 300`, keeping `END_SENSITIVITY_HIGH` and `silenceDurationMs: 800`.
 - A Live session that ended with an error never has its resume handle stored; stored handles for that user are dropped. Connect-with-handle failure retries once without a handle.
 - Recovery from a failed Live session: send `session_reset`, back off 0.5 s, reconnect fresh. At most 3 consecutive recoveries where each session lived < 30 s, then `error` with `fatal:true`.
 - GoAway: reconnect with the latest resume handle, send `session_reset` reason `goaway`.

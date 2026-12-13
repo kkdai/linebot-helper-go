@@ -1519,6 +1519,7 @@ func TestSession_DiagnosticLogStatsAndSanitizedCloseReason(t *testing.T) {
 	for _, want := range []string{
 		"handsfree=true",
 		"vad_sensitivity=default",
+		"silence_duration_ms=800",
 		"audio_peak=1000",
 		"audio_nonsilent_chunks=1",
 		"audio_bytes_sent=8",
