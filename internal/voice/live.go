@@ -16,6 +16,16 @@ const (
 	VoiceResumeTTL     = 900 * time.Second
 	DelegateTimeout    = 2 * time.Minute
 	DefaultToolTimeout = 15 * time.Second
+
+	// Handsfree automatic VAD parameters sent in setup.realtimeInputConfig.automaticActivityDetection.
+	// Background noise can prevent Gemini Live from ever detecting end-of-speech when VAD fields are
+	// omitted or END_SENSITIVITY_LOW is used, so both default and noisy ("low") modes always use
+	// END_SENSITIVITY_HIGH with an 800 ms silence window. Noisy ("low") mode lowers only
+	// startOfSpeechSensitivity to reduce false triggers and widens prefixPaddingMs to 300 ms so
+	// speech onset is not clipped.
+	HandsfreePrefixPaddingDefaultMs = 200
+	HandsfreePrefixPaddingLowVADMs  = 300
+	HandsfreeSilenceDurationMs      = 800
 )
 
 // Turn represents one completed user-AI voice conversation turn.
@@ -144,7 +154,18 @@ func BuildLiveSetupMessage(model, systemInstruction string, handsfree bool, tool
 		setup["realtimeInputConfig"] = map[string]any{
 			"automaticActivityDetection": map[string]any{
 				"startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
-				"endOfSpeechSensitivity":   "END_SENSITIVITY_LOW",
+				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
+				"prefixPaddingMs":          HandsfreePrefixPaddingLowVADMs,
+				"silenceDurationMs":        HandsfreeSilenceDurationMs,
+			},
+		}
+	} else {
+		setup["realtimeInputConfig"] = map[string]any{
+			"automaticActivityDetection": map[string]any{
+				"startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+				"endOfSpeechSensitivity":   "END_SENSITIVITY_HIGH",
+				"prefixPaddingMs":          HandsfreePrefixPaddingDefaultMs,
+				"silenceDurationMs":        HandsfreeSilenceDurationMs,
 			},
 		}
 	}
