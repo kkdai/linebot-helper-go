@@ -29,7 +29,7 @@ const (
 type TrendsBatchConfig struct {
 	TimeRange              string // default: "weekly"
 	Limit                  int    // default: 10
-	Model                  string // default: "gemini-3.8-flash"
+	Model                  string // default: "gemini-4-hydrogen"
 	GitHubToken            string
 	LineUserID             string
 	AppBaseURL             string // e.g., https://linebot-helper-go-xxx.run.app for /reports/{id}

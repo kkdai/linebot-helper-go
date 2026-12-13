@@ -90,7 +90,7 @@ func LoadFromEnv() (*Config, error) {
 		WebhookSigningSecret:  os.Getenv("WEBHOOK_SIGNING_SECRET"),
 		WebhookDomain:         os.Getenv("WEBHOOK_DOMAIN"),
 		ChatModel:             envOrDefault("CHAT_MODEL", "gemini-3.1-flash-lite"),
-		OrchestratorModel:     envOrDefault("ORCHESTRATOR_MODEL", "gemini-3.8-flash"),
+		OrchestratorModel:     envOrDefault("ORCHESTRATOR_MODEL", "gemini-4-hydrogen"),
 		FastModel:             envOrDefault("FAST_MODEL", "gemini-3.1-flash-lite"),
 		VoiceModel:            envOrDefault("VOICE_MODEL", "gemini-3.8-live"),
 		SessionTimeoutMinutes: envIntOrDefault("SESSION_TIMEOUT_MINUTES", 30),

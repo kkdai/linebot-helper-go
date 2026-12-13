@@ -115,7 +115,9 @@ func TestEnrichAndAnalyzeGitHubTrends(t *testing.T) {
 	}))
 	defer ghSrv.Close()
 
+	var geminiReqPath string
 	geminiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		geminiReqPath = r.URL.Path
 		llmJSON := `{
 			"macro_summary": "本週全球開源社群以多代理協作框架與高並發雲原生工具為核心趨勢。",
 			"projects": [
@@ -162,9 +164,12 @@ func TestEnrichAndAnalyzeGitHubTrends(t *testing.T) {
 	gClient := gemini.NewClient("", "global", "fake-api-key")
 	gClient.DeveloperBaseURL = geminiSrv.URL
 
-	report, err := AnalyzeGitHubTrends(context.Background(), gClient, enriched, "gemini-3.8-flash")
+	report, err := AnalyzeGitHubTrends(context.Background(), gClient, enriched, "")
 	if err != nil {
 		t.Fatalf("AnalyzeGitHubTrends failed: %v", err)
+	}
+	if !strings.Contains(geminiReqPath, "models/gemini-4-hydrogen:generateContent") {
+		t.Errorf("expected default trends model gemini-4-hydrogen in request path, got %q", geminiReqPath)
 	}
 	if !strings.Contains(report.MacroSummary, "多代理協作框架") {
 		t.Errorf("unexpected macro summary: %s", report.MacroSummary)
