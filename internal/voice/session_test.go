@@ -160,6 +160,13 @@ func TestSession_ThreeQuickFailuresThenFatalError(t *testing.T) {
 		t.Fatalf("expected fatal:true error, got %+v", fatalMsg)
 	}
 
+	// Read server close frame so RFC 6455 closing handshake completes immediately.
+	_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr := browserClient.ReadMessage()
+	if !websocket.IsCloseError(closeErr, websocket.CloseInternalServerErr) {
+		t.Fatalf("expected close 1011 after fatal error, got %v", closeErr)
+	}
+
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -225,6 +232,7 @@ func TestSession_LongLivedResetsFailureCounter(t *testing.T) {
 		}
 	}
 
+	_ = browserClient.Close()
 	cancel()
 	select {
 	case <-done:
@@ -309,6 +317,7 @@ func TestSession_LiveCloseDuringSlowToolResetsPromptly(t *testing.T) {
 		t.Fatalf("expected second ready after recovery, got %+v err=%v", msg3, err)
 	}
 
+	_ = browserClient.Close()
 	cancel()
 	select {
 	case <-done:
@@ -427,6 +436,7 @@ func TestSession_ConnectWithHandleRetriesOnceWithoutHandle(t *testing.T) {
 		t.Errorf("expected stale handle deleted from store, got %q", stored)
 	}
 
+	_ = browserClient.Close()
 	cancel()
 	<-done
 }
@@ -504,6 +514,7 @@ func TestSession_HandsfreeNoActivitySignals(t *testing.T) {
 	}
 	receivedMu.Unlock()
 
+	_ = browserClient.Close()
 	cancel()
 	<-done
 }
@@ -851,10 +862,165 @@ func TestSession_LongLivedGoAwayDoesNotCountAsFailure(t *testing.T) {
 		t.Fatalf("expected latest handle long-handle-4 preserved on 5th connection, got %q", h)
 	}
 
+	_ = browserClient.Close()
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("session.Run did not exit on cancel")
+	}
+}
+
+func TestWriteFatalErrorAndClose_GracefulHandshake(t *testing.T) {
+	browserClient, browserServer := newBrowserPair(t)
+
+	serverDone := make(chan time.Time, 1)
+	go func() {
+		WriteFatalErrorAndClose(browserServer, "身份驗證失敗")
+		_ = browserServer.Close()
+		serverDone <- time.Now()
+	}()
+
+	// Delay 300ms before reading; server must NOT close TCP before peer receives close frame and replies.
+	start := time.Now()
+	time.Sleep(300 * time.Millisecond)
+
+	select {
+	case closedAt := <-serverDone:
+		t.Fatalf("server closed TCP prematurely after %v before client read error/close frame", closedAt.Sub(start))
+	default:
+	}
+
+	// 1. Client must still read the fatal error JSON frame.
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil {
+		t.Fatalf("expected error JSON frame after 300ms delay, got err: %v", err)
+	}
+	if msg["type"] != "error" || msg["fatal"] != true || msg["message"] != "身份驗證失敗" {
+		t.Fatalf("unexpected error JSON frame: %+v", msg)
+	}
+
+	// 2. Client reads the 1008 close frame (gorilla's default CloseHandler replies with close frame).
+	_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr := browserClient.ReadMessage()
+	if !websocket.IsCloseError(closeErr, websocket.ClosePolicyViolation) {
+		t.Fatalf("expected close 1008 (PolicyViolation), got %v", closeErr)
+	}
+
+	// 3. Server should finish closing promptly once peer replied.
+	select {
+	case closedAt := <-serverDone:
+		if closedAt.Sub(start) < 280*time.Millisecond {
+			t.Fatalf("server closed too early: %v", closedAt.Sub(start))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not finish closing after peer close reply")
+	}
+}
+
+func TestSession_FatalErrorGracefulClose(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		time.Sleep(5 * time.Millisecond)
+		_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "upstream boom"))
+	})
+
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-fatal-graceful",
+		UserID:             "U-fatal-graceful",
+		LiveURL:            fg.wsURL,
+		Handsfree:          true,
+		RecoveryBackoff:    10 * time.Millisecond,
+		LongLivedThreshold: 5 * time.Second,
+		MaxQuickRecoveries: 1,
+	})
+
+	runDone := make(chan time.Time, 1)
+	go func() {
+		_ = sess.Run(context.Background())
+		_ = browserServer.Close()
+		runDone <- time.Now()
+	}()
+
+	// Drain initial ready + 1 session_reset + 2nd ready; after 2nd ready, next failure is fatal.
+	readySeen := 0
+	for readySeen < 2 {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("read err before 2nd ready: %v", err)
+		}
+		if msg["type"] == "ready" {
+			readySeen++
+		}
+	}
+
+	// Delay 300ms before reading the fatal error and close frame.
+	start := time.Now()
+	time.Sleep(300 * time.Millisecond)
+
+	select {
+	case doneAt := <-runDone:
+		t.Fatalf("session.Run exited prematurely after %v before client read fatal error/close frame", doneAt.Sub(start))
+	default:
+	}
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil {
+		t.Fatalf("expected fatal error JSON after 300ms delay, got err: %v", err)
+	}
+	if msg["type"] != "error" || msg["fatal"] != true {
+		t.Fatalf("expected fatal:true error, got %+v", msg)
+	}
+
+	// Read server close frame (triggers gorilla's close reply).
+	_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _, closeErr := browserClient.ReadMessage()
+	if !websocket.IsCloseError(closeErr, websocket.CloseInternalServerErr, websocket.ClosePolicyViolation, websocket.CloseNormalClosure) {
+		t.Fatalf("expected clean WebSocket close frame after fatal error, got %v", closeErr)
+	}
+
+	select {
+	case doneAt := <-runDone:
+		if doneAt.Sub(start) < 280*time.Millisecond {
+			t.Fatalf("session.Run exited too early: %v", doneAt.Sub(start))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit after peer close reply")
+	}
+
+	_ = browserClient.Close()
+	leakDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline+2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after fatal graceful close: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+}
+
+func TestWriteFatalErrorAndClose_TimeoutWhenPeerSilent(t *testing.T) {
+	oldTimeout := GracefulCloseTimeout
+	GracefulCloseTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { GracefulCloseTimeout = oldTimeout })
+
+	_, browserServer := newBrowserPair(t)
+
+	start := time.Now()
+	WriteFatalErrorAndClose(browserServer, "無效的初始化訊息")
+	_ = browserServer.Close()
+	elapsed := time.Since(start)
+
+	if elapsed < 120*time.Millisecond {
+		t.Fatalf("expected server to wait for GracefulCloseTimeout (~150ms), returned in %v", elapsed)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("server hung past GracefulCloseTimeout: %v", elapsed)
 	}
 }

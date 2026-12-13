@@ -10,6 +10,12 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const DefaultGracefulCloseTimeout = 3 * time.Second
+
+// GracefulCloseTimeout controls how long WriteFatalErrorAndClose waits for the
+// peer's RFC 6455 close response frame before closing the underlying TCP connection.
+var GracefulCloseTimeout = DefaultGracefulCloseTimeout
+
 type wsFrame struct {
 	msgType int
 	data    []byte
@@ -20,14 +26,15 @@ type wsFrame struct {
 // This is the ONLY file in internal/voice (and voice_ws.go) permitted to call
 // gorilla/websocket write methods, enforced by TestSingleWriterGuard.
 type wsWriter struct {
-	conn         *websocket.Conn
-	ch           chan wsFrame
-	stopCh       chan struct{}
-	doneCh       chan struct{}
-	writeTimeout time.Duration
-	pingInterval time.Duration
-	onError      func(error)
-	stopOnce     sync.Once
+	conn          *websocket.Conn
+	ch            chan wsFrame
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	writeTimeout  time.Duration
+	pingInterval  time.Duration
+	onError       func(error)
+	stopOnce      sync.Once
+	closeSentOnce sync.Once
 }
 
 func newWSWriter(conn *websocket.Conn, bufSize int, writeTimeout, pingInterval time.Duration, onError func(error)) *wsWriter {
@@ -152,6 +159,42 @@ func (w *wsWriter) TrySendBinary(data []byte) bool {
 	}
 }
 
+// SendCloseOnce sends a WebSocket close control frame at most once through the single
+// writer goroutine and waits for the write to finish (bounded by writeTimeout).
+func (w *wsWriter) SendCloseOnce(code int, text string) error {
+	var sendErr error
+	w.closeSentOnce.Do(func() {
+		done := make(chan error, 1)
+		timer := time.NewTimer(w.writeTimeout)
+		defer timer.Stop()
+		frame := wsFrame{
+			msgType: websocket.CloseMessage,
+			data:    websocket.FormatCloseMessage(code, text),
+			done:    done,
+		}
+		select {
+		case <-w.stopCh:
+			sendErr = errors.New("websocket writer closed")
+			return
+		case <-w.doneCh:
+			sendErr = errors.New("websocket writer exited")
+			return
+		case <-timer.C:
+			sendErr = errors.New("websocket close enqueue timed out")
+			return
+		case w.ch <- frame:
+		}
+		select {
+		case sendErr = <-done:
+		case <-w.doneCh:
+			sendErr = errors.New("websocket writer exited")
+		case <-timer.C:
+			sendErr = errors.New("websocket close write timed out")
+		}
+	})
+	return sendErr
+}
+
 func (w *wsWriter) CloseAndWait() {
 	w.stopOnce.Do(func() {
 		close(w.stopCh)
@@ -159,8 +202,9 @@ func (w *wsWriter) CloseAndWait() {
 	<-w.doneCh
 }
 
-// WriteFatalErrorAndClose sends a fatal protocol error JSON frame and a normal close frame
-// on a newly upgraded WebSocket before a Session has started.
+// WriteFatalErrorAndClose sends a fatal protocol error JSON frame and a 1008 close frame
+// on a newly upgraded WebSocket before a Session has started, then drains incoming frames
+// up to GracefulCloseTimeout until the peer completes the RFC 6455 closing handshake.
 func WriteFatalErrorAndClose(conn *websocket.Conn, message string) {
 	if conn == nil {
 		return
@@ -176,4 +220,19 @@ func WriteFatalErrorAndClose(conn *websocket.Conn, message string) {
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, message))
+
+	timeout := GracefulCloseTimeout
+	if timeout <= 0 {
+		timeout = DefaultGracefulCloseTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	_ = conn.SetReadDeadline(deadline)
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+	}
 }

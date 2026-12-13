@@ -97,15 +97,16 @@ type SessionConfig struct {
 	ToolHandler       ToolHandler
 	Dialer            *websocket.Dialer
 
-	PingInterval       time.Duration
-	PongWait           time.Duration
-	WriteTimeout       time.Duration
-	SetupTimeout       time.Duration
-	RecoveryBackoff    time.Duration
-	LongLivedThreshold time.Duration
-	MaxQuickRecoveries int
-	BrowserSendBuffer  int
-	GeminiSendBuffer   int
+	PingInterval         time.Duration
+	PongWait             time.Duration
+	WriteTimeout         time.Duration
+	SetupTimeout         time.Duration
+	RecoveryBackoff      time.Duration
+	LongLivedThreshold   time.Duration
+	GracefulCloseTimeout time.Duration
+	MaxQuickRecoveries   int
+	BrowserSendBuffer    int
+	GeminiSendBuffer     int
 }
 
 func (c *SessionConfig) withDefaults() SessionConfig {
@@ -130,6 +131,9 @@ func (c *SessionConfig) withDefaults() SessionConfig {
 	}
 	if out.LongLivedThreshold <= 0 {
 		out.LongLivedThreshold = DefaultLongLivedThreshold
+	}
+	if out.GracefulCloseTimeout <= 0 {
+		out.GracefulCloseTimeout = DefaultGracefulCloseTimeout
 	}
 	if out.MaxQuickRecoveries <= 0 {
 		out.MaxQuickRecoveries = DefaultMaxQuickRecoveries
@@ -247,12 +251,30 @@ func (s *Session) Run(ctx context.Context) error {
 		return s.browserWS.SetReadDeadline(time.Now().Add(s.cfg.PongWait))
 	})
 
-	// Close browserWS as soon as sessionCtx is cancelled so browserReader unblocks immediately.
+	// On sessionCtx cancellation, perform RFC 6455 graceful close when the server initiated
+	// shutdown (browserReaderLoop still active): send close frame via browserWriter and let
+	// browserReaderLoop (the single reader) wait for the peer's close reply or timeout before
+	// closing the underlying TCP connection.
+	browserReaderDone := make(chan struct{})
 	var closeWatcherWG sync.WaitGroup
 	closeWatcherWG.Add(1)
 	go func() {
 		defer closeWatcherWG.Done()
 		<-sessionCtx.Done()
+		select {
+		case <-browserReaderDone:
+			// Peer already closed or errored; close immediately.
+		default:
+			_ = browserWriter.SendCloseOnce(websocket.CloseNormalClosure, "")
+			deadline := time.Now().Add(s.cfg.GracefulCloseTimeout)
+			_ = s.browserWS.SetReadDeadline(deadline)
+			timer := time.NewTimer(s.cfg.GracefulCloseTimeout)
+			select {
+			case <-browserReaderDone:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
 		_ = s.browserWS.Close()
 	}()
 
@@ -262,6 +284,7 @@ func (s *Session) Run(ctx context.Context) error {
 	// Single browser reader goroutine surviving all Gemini Live reconnects.
 	go func() {
 		defer wg.Done()
+		defer close(browserReaderDone)
 		defer cancel()
 		s.browserReaderLoop(sessionCtx)
 	}()
@@ -275,9 +298,9 @@ func (s *Session) Run(ctx context.Context) error {
 
 	wg.Wait()
 	cancel()
+	closeWatcherWG.Wait()
 	s.toolWG.Wait()
 	browserWriter.CloseAndWait()
-	closeWatcherWG.Wait()
 	return nil
 }
 
@@ -294,6 +317,10 @@ func (s *Session) browserReaderLoop(ctx context.Context) {
 				slog.Info("Voice browser disconnected", "session_id", s.cfg.SessionID, "user", redactedUser, "close_code", extractCloseCode(err))
 			}
 			return
+		}
+		// During graceful close (sessionCtx already cancelled), drain until peer close frame or deadline.
+		if ctx.Err() != nil {
+			continue
 		}
 
 		if msgType == websocket.BinaryMessage {
@@ -472,6 +499,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 						"message": "語音服務暫時無法使用，請重新連線",
 						"fatal":   true,
 					})
+					_ = browserWriter.SendCloseOnce(websocket.CloseInternalServerErr, "語音服務暫時無法使用，請重新連線")
 					return
 				}
 			} else {
@@ -537,6 +565,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 				"message": "語音服務暫時無法使用，請重新連線",
 				"fatal":   true,
 			})
+			_ = browserWriter.SendCloseOnce(websocket.CloseInternalServerErr, "語音服務暫時無法使用，請重新連線")
 			return
 		}
 
