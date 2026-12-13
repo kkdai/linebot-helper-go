@@ -9,13 +9,21 @@ class PCMProcessor extends AudioWorkletProcessor {
     super();
     this.audioQueue = [];
     this.currentOffset = 0;
+    this.hasQueuedAudio = false;
 
     this.port.onmessage = (event) => {
       if (event.data === 'interrupt') {
         this.audioQueue = [];
         this.currentOffset = 0;
-      } else if (event.data instanceof Float32Array) {
+        this.hasQueuedAudio = false;
+      } else if (event.data === 'check_drained') {
+        if (this.audioQueue.length === 0) {
+          this.hasQueuedAudio = false;
+          this.port.postMessage('drained');
+        }
+      } else if (event.data instanceof Float32Array && event.data.length > 0) {
         this.audioQueue.push(event.data);
+        this.hasQueuedAudio = true;
       }
     };
   }
@@ -52,6 +60,11 @@ class PCMProcessor extends AudioWorkletProcessor {
 
     while (outputIndex < channel.length) {
       channel[outputIndex++] = 0;
+    }
+
+    if (this.hasQueuedAudio && this.audioQueue.length === 0) {
+      this.hasQueuedAudio = false;
+      this.port.postMessage('drained');
     }
 
     return true;
