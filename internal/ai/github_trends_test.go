@@ -162,7 +162,7 @@ func TestEnrichAndAnalyzeGitHubTrends(t *testing.T) {
 	gClient := gemini.NewClient("", "global", "fake-api-key")
 	gClient.DeveloperBaseURL = geminiSrv.URL
 
-	report, err := AnalyzeGitHubTrends(context.Background(), gClient, enriched, "gemini-2.5-flash")
+	report, err := AnalyzeGitHubTrends(context.Background(), gClient, enriched, "gemini-3.8-flash")
 	if err != nil {
 		t.Fatalf("AnalyzeGitHubTrends failed: %v", err)
 	}

@@ -81,7 +81,7 @@ func NewOrchestrator(cfg *config.Config, client *gemini.Client, sm *services.Ses
 		}
 	}
 
-	orchModel := "gemini-2.5-pro"
+	orchModel := "gemini-3.8-flash"
 	if cfg != nil && cfg.OrchestratorModel != "" {
 		orchModel = cfg.OrchestratorModel
 	}
