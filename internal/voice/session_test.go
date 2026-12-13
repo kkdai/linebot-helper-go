@@ -1,0 +1,715 @@
+package voice
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+type fakeGeminiServer struct {
+	srv      *httptest.Server
+	wsURL    string
+	mu       sync.Mutex
+	connCnt  int
+	setups   []map[string]any
+	upgrader websocket.Upgrader
+}
+
+func newFakeGeminiServer(t *testing.T, handler func(connNum int, conn *websocket.Conn, setupMsg map[string]any)) *fakeGeminiServer {
+	t.Helper()
+	f := &fakeGeminiServer{
+		upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
+	}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := f.upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, setupBytes, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var setupMsg map[string]any
+		_ = json.Unmarshal(setupBytes, &setupMsg)
+
+		f.mu.Lock()
+		f.connCnt++
+		num := f.connCnt
+		f.setups = append(f.setups, setupMsg)
+		f.mu.Unlock()
+
+		handler(num, conn, setupMsg)
+	}))
+	f.wsURL = "ws" + strings.TrimPrefix(f.srv.URL, "http")
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeGeminiServer) setupHandle(idx int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if idx >= len(f.setups) {
+		return ""
+	}
+	setup, _ := f.setups[idx]["setup"].(map[string]any)
+	resump, _ := setup["sessionResumption"].(map[string]any)
+	h, _ := resump["handle"].(string)
+	return h
+}
+
+func newBrowserPair(t *testing.T) (clientConn, serverConn *websocket.Conn) {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	serverCh := make(chan *websocket.Conn, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			serverCh <- c
+		}
+	}))
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial browser pair: %v", err)
+	}
+	server := <-serverCh
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	return client, server
+}
+
+func readJSON(t *testing.T, conn *websocket.Conn, timeout time.Duration) (map[string]any, error) {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
+	_, data, err := conn.ReadMessage()
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func TestSession_ThreeQuickFailuresThenFatalError(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		time.Sleep(10 * time.Millisecond)
+		_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "internal error"))
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	store := NewMemoryResumeHandleStore(time.Minute)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-3fail",
+		UserID:             "U-3fail",
+		LiveURL:            fg.wsURL,
+		HandleStore:        store,
+		Handsfree:          true,
+		RecoveryBackoff:    20 * time.Millisecond,
+		LongLivedThreshold: 5 * time.Second,
+		MaxQuickRecoveries: 3,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	resets := 0
+	var fatalMsg map[string]any
+	for i := 0; i < 20; i++ {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected read err before fatal: %v", err)
+		}
+		if msg["type"] == "session_reset" {
+			resets++
+		}
+		if msg["type"] == "error" {
+			fatalMsg = msg
+			break
+		}
+	}
+
+	if resets != 3 {
+		t.Fatalf("expected 3 session_reset recoveries before fatal error, got %d", resets)
+	}
+	if fatalMsg == nil || fatalMsg["fatal"] != true {
+		t.Fatalf("expected fatal:true error, got %+v", fatalMsg)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit after fatal error")
+	}
+}
+
+func TestSession_LongLivedResetsFailureCounter(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		switch connNum {
+		case 1, 2:
+			// Two quick failures
+			time.Sleep(5 * time.Millisecond)
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "quick fail"))
+		case 3:
+			// Long-lived session (> LongLivedThreshold=80ms) then fails -> resets counter!
+			time.Sleep(110 * time.Millisecond)
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "late fail"))
+		case 4, 5:
+			// Two more quick failures should still recover because counter was reset!
+			time.Sleep(5 * time.Millisecond)
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1011, "quick fail after reset"))
+		default:
+			// Connection 6 stays up
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-longlived",
+		UserID:             "U-longlived",
+		LiveURL:            fg.wsURL,
+		Handsfree:          true,
+		RecoveryBackoff:    15 * time.Millisecond,
+		LongLivedThreshold: 80 * time.Millisecond,
+		MaxQuickRecoveries: 3,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	readyCount := 0
+	for readyCount < 6 {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("read err at readyCount=%d: %v", readyCount, err)
+		}
+		if msg["type"] == "error" {
+			t.Fatalf("unexpected fatal error before 6th connection (counter should have reset): %+v", msg)
+		}
+		if msg["type"] == "ready" {
+			readyCount++
+		}
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit on cancel")
+	}
+}
+
+func TestSession_ConnectWithHandleRetriesOnceWithoutHandle(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		if connNum == 1 {
+			// Reject stale handle before setupComplete
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1008, "invalid resume handle"))
+			return
+		}
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	store := NewMemoryResumeHandleStore(time.Minute)
+	store.Set("U-stale", "stale-handle-999")
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:       "s-stale",
+		UserID:          "U-stale",
+		LiveURL:         fg.wsURL,
+		HandleStore:     store,
+		Handsfree:       true,
+		RecoveryBackoff: 500 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected immediate ready after handle fallback, got msg=%+v err=%v", msg, err)
+	}
+	if h0 := fg.setupHandle(0); h0 != "stale-handle-999" {
+		t.Errorf("conn 1 expected stale-handle-999, got %q", h0)
+	}
+	if h1 := fg.setupHandle(1); h1 != "" {
+		t.Errorf("conn 2 expected empty handle after retry, got %q", h1)
+	}
+	if stored := store.Get("U-stale"); stored != "" {
+		t.Errorf("expected stale handle deleted from store, got %q", stored)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestSession_HandsfreeNoActivitySignals(t *testing.T) {
+	var receivedMu sync.Mutex
+	var received []map[string]any
+	gotAudio := make(chan struct{}, 1)
+
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var m map[string]any
+			if json.Unmarshal(data, &m) == nil {
+				receivedMu.Lock()
+				received = append(received, m)
+				receivedMu.Unlock()
+				if ri, ok := m["realtimeInput"].(map[string]any); ok {
+					if _, hasAudio := ri["audio"]; hasAudio {
+						select {
+						case gotAudio <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID: "s-hf",
+		UserID:    "U-hf",
+		LiveURL:   fg.wsURL,
+		Handsfree: true,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected ready, got %+v err=%v", msg, err)
+	}
+
+	_ = browserClient.WriteJSON(map[string]any{"type": "start_of_speech"})
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, []byte{0x01, 0x02})
+	_ = browserClient.WriteJSON(map[string]any{"type": "end_of_speech"})
+
+	select {
+	case <-gotAudio:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for handsfree audio")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	receivedMu.Lock()
+	for _, m := range received {
+		if ri, ok := m["realtimeInput"].(map[string]any); ok {
+			if _, hasStart := ri["activityStart"]; hasStart {
+				t.Errorf("handsfree must not send activityStart: %+v", m)
+			}
+			if _, hasEnd := ri["activityEnd"]; hasEnd {
+				t.Errorf("handsfree must not send activityEnd: %+v", m)
+			}
+		}
+	}
+	receivedMu.Unlock()
+
+	cancel()
+	<-done
+}
+
+func TestSession_SlowConsumer(t *testing.T) {
+	// Fake Gemini blasts hundreds of audio chunks while browserClient never reads.
+	// Session must not deadlock and must exit cleanly on disconnect/timeout.
+	var chunksSent atomic.Int32
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		audioB64 := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 1024))
+		for i := 0; i < 300; i++ {
+			err := conn.WriteJSON(map[string]any{
+				"serverContent": map[string]any{
+					"modelTurn": map[string]any{
+						"parts": []map[string]any{
+							{"inlineData": map[string]any{"data": audioB64}},
+						},
+					},
+				},
+			})
+			if err != nil {
+				return
+			}
+			chunksSent.Add(1)
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:         "s-slow",
+		UserID:            "U-slow",
+		LiveURL:           fg.wsURL,
+		Handsfree:         true,
+		BrowserSendBuffer: 4,
+		WriteTimeout:      200 * time.Millisecond,
+	})
+
+	runtime.GC()
+	baseline := runtime.NumGoroutine()
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	// Wait until Gemini has blasted audio into the small buffer without browser reading.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && chunksSent.Load() < 50 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if chunksSent.Load() < 50 {
+		t.Fatalf("expected Gemini reader to stay unblocked despite slow consumer, only sent %d chunks", chunksSent.Load())
+	}
+
+	// Now disconnect slow consumer; session must exit cleanly within 2s.
+	_ = browserClient.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session did not terminate promptly after slow consumer disconnect")
+	}
+
+	leakDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline+2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after slow consumer: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+}
+
+func TestSession_PingPongLiveness(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	// Disable pong response on client so PongWait expires.
+	browserClient.SetPingHandler(func(string) error { return nil })
+
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:    "s-liveness",
+		UserID:       "U-liveness",
+		LiveURL:      fg.wsURL,
+		Handsfree:    true,
+		PingInterval: 30 * time.Millisecond,
+		PongWait:     100 * time.Millisecond,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	// Session should close itself because client never responds with pong.
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected session to close when browser fails to reply to ping within PongWait")
+	}
+}
+
+func TestNoAPIKeyInLogsOrErrors(t *testing.T) {
+	const secretKey = "AIzaSySUPER_SECRET_KEY_DO_NOT_LOG_987654"
+
+	// Capture slog output.
+	var logBuf bytes.Buffer
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	// 1. Direct sanitizer checks
+	badURL := "wss://generativelanguage.googleapis.com/ws/foo?key=" + secretKey + "&alt=json"
+	if got := SanitizeURL(badURL); strings.Contains(got, secretKey) {
+		t.Fatalf("SanitizeURL leaked secret key: %q", got)
+	}
+	rawErr := errors.New("dial tcp 127.0.0.1:1: connect refused for " + badURL)
+	if got := SanitizeError(rawErr, secretKey).Error(); strings.Contains(got, secretKey) {
+		t.Fatalf("SanitizeError leaked secret key: %q", got)
+	}
+
+	// 2. Real session dial failure with API key in LiveURL must never log the key.
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-nokey",
+		UserID:             "U-secret-user-1234567890",
+		LiveURL:            "ws://127.0.0.1:1/ws/live?key=" + secretKey,
+		APIKey:             secretKey,
+		Handsfree:          true,
+		RecoveryBackoff:    10 * time.Millisecond,
+		MaxQuickRecoveries: 1,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	// Drain until fatal error or close.
+	for i := 0; i < 5; i++ {
+		if _, err := readJSON(t, browserClient, 2*time.Second); err != nil {
+			break
+		}
+	}
+	<-done
+
+	logs := logBuf.String()
+	if strings.Contains(logs, secretKey) {
+		t.Fatalf("logs leaked API key! logs:\n%s", logs)
+	}
+	if strings.Contains(logs, "U-secret-user-1234567890") {
+		t.Fatalf("logs leaked raw user ID! logs:\n%s", logs)
+	}
+}
+
+func TestRedactAndVerifyLineIDToken(t *testing.T) {
+	r1 := RedactUserID("U1234567890abcdef")
+	r2 := RedactUserID("U1234567890abcdef")
+	if r1 != r2 || strings.Contains(r1, "1234567890") {
+		t.Fatalf("RedactUserID should be stable and hide raw ID, got %q", r1)
+	}
+
+	sanitized := SanitizeClientErrorField("line1\nline2\r\nline3", 10)
+	if strings.ContainsAny(sanitized, "\r\n") || len([]rune(sanitized)) > 10 {
+		t.Fatalf("SanitizeClientErrorField failed: %q", sanitized)
+	}
+
+	// Mock LINE verify server
+	verifySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("client_id") == "chan-123" && r.FormValue("id_token") == "valid-tok" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"sub": "U-verified-sub"})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_request"}`))
+	}))
+	defer verifySrv.Close()
+
+	sub, err := VerifyLineIDToken(context.Background(), verifySrv.Client(), verifySrv.URL, "valid-tok", "chan-123")
+	if err != nil || sub != "U-verified-sub" {
+		t.Fatalf("expected U-verified-sub, got sub=%q err=%v", sub, err)
+	}
+
+	_, err = VerifyLineIDToken(context.Background(), verifySrv.Client(), verifySrv.URL, "bad-secret-tok", "chan-123")
+	if err == nil {
+		t.Fatal("expected error for invalid token")
+	}
+	if strings.Contains(err.Error(), "bad-secret-tok") {
+		t.Fatalf("error leaked id_token: %v", err)
+	}
+}
+
+func TestSession_RapidGoAwayBoundedThenFatalAndNoLeak(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		_ = conn.WriteJSON(map[string]any{
+			"sessionResumptionUpdate": map[string]any{
+				"resumable": true,
+				"newHandle": "rapid-goaway-handle",
+			},
+		})
+		_ = conn.WriteJSON(map[string]any{"goAway": map[string]any{"timeLeft": "0s"}})
+	})
+
+	runtime.GC()
+	time.Sleep(30 * time.Millisecond)
+	baseline := runtime.NumGoroutine()
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-rapid-goaway",
+		UserID:             "U-rapid-goaway",
+		LiveURL:            fg.wsURL,
+		Handsfree:          true,
+		RecoveryBackoff:    20 * time.Millisecond,
+		LongLivedThreshold: 5 * time.Second,
+		MaxQuickRecoveries: 3,
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(context.Background())
+		close(done)
+	}()
+
+	resets := 0
+	var fatalMsg map[string]any
+	for i := 0; i < 20; i++ {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("unexpected read err before fatal (resets=%d): %v", resets, err)
+		}
+		if msg["type"] == "session_reset" {
+			if msg["reason"] != "goaway" {
+				t.Fatalf("expected reason=goaway, got %+v", msg)
+			}
+			resets++
+		}
+		if msg["type"] == "error" {
+			fatalMsg = msg
+			break
+		}
+	}
+
+	if resets != 3 {
+		t.Fatalf("expected 3 bounded goaway session_reset recoveries, got %d", resets)
+	}
+	if fatalMsg == nil || fatalMsg["fatal"] != true {
+		t.Fatalf("expected fatal:true error after repeated rapid GoAway, got %+v", fatalMsg)
+	}
+
+	_ = browserClient.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit after fatal rapid GoAway")
+	}
+
+	leakDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(leakDeadline) {
+		runtime.GC()
+		if runtime.NumGoroutine() <= baseline+2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("goroutine leak after rapid GoAway: baseline=%d after=%d", baseline, runtime.NumGoroutine())
+}
+
+func TestSession_LongLivedGoAwayDoesNotCountAsFailure(t *testing.T) {
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		if connNum <= 4 {
+			_ = conn.WriteJSON(map[string]any{
+				"sessionResumptionUpdate": map[string]any{
+					"resumable": true,
+					"newHandle": "long-handle-" + string(rune('0'+connNum)),
+				},
+			})
+			// Stay alive longer than LongLivedThreshold (40ms) before GoAway.
+			time.Sleep(60 * time.Millisecond)
+			_ = conn.WriteJSON(map[string]any{"goAway": map[string]any{"timeLeft": "5s"}})
+			return
+		}
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:          "s-long-goaway",
+		UserID:             "U-long-goaway",
+		LiveURL:            fg.wsURL,
+		Handsfree:          true,
+		RecoveryBackoff:    5 * time.Second, // Long-lived GoAway must NOT wait for this backoff
+		LongLivedThreshold: 40 * time.Millisecond,
+		MaxQuickRecoveries: 2, // 4 consecutive long-lived GoAways must exceed this without fatal error
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	readyCount := 0
+	for readyCount < 5 {
+		msg, err := readJSON(t, browserClient, 2*time.Second)
+		if err != nil {
+			t.Fatalf("read err at readyCount=%d: %v", readyCount, err)
+		}
+		if msg["type"] == "error" {
+			t.Fatalf("long-lived GoAway must not trigger fatal error: %+v", msg)
+		}
+		if msg["type"] == "ready" {
+			readyCount++
+		}
+	}
+
+	if h := fg.setupHandle(4); h != "long-handle-4" {
+		t.Fatalf("expected latest handle long-handle-4 preserved on 5th connection, got %q", h)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session.Run did not exit on cancel")
+	}
+}

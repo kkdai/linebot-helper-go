@@ -2,15 +2,10 @@ package voice
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/kkdai/linebot-helper-go/internal/ai"
 	"github.com/kkdai/linebot-helper-go/internal/gemini"
 )
@@ -19,66 +14,13 @@ const (
 	DefaultVoiceModel = "gemini-3.8-live"
 	DefaultVoiceName  = "Aoede"
 	VoiceResumeTTL    = 900 * time.Second
+	DelegateTimeout   = 2 * time.Minute
 )
 
 // Turn represents one completed user-AI voice conversation turn.
 type Turn struct {
 	UserSpeech string
 	AIResponse string
-}
-
-// SessionState holds mutable state for an active voice session.
-type SessionState struct {
-	mu           sync.Mutex
-	Handsfree    bool
-	Interrupted  bool
-	ResumeHandle string
-	GoAway       bool
-	Turns        []Turn
-}
-
-// SetInterrupted sets the interrupted flag thread-safely.
-func (s *SessionState) SetInterrupted(v bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.Interrupted = v
-}
-
-// IsInterrupted reads the interrupted flag thread-safely.
-func (s *SessionState) IsInterrupted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.Interrupted
-}
-
-// SetResumeHandle updates the session resumption handle thread-safely.
-func (s *SessionState) SetResumeHandle(h string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ResumeHandle = h
-}
-
-// GetResumeHandle returns the current session resumption handle.
-func (s *SessionState) GetResumeHandle() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.ResumeHandle
-}
-
-// AddTurn appends a completed turn to the session state.
-func (s *SessionState) AddTurn(userSpeech, aiResponse string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.Turns = append(s.Turns, Turn{UserSpeech: userSpeech, AIResponse: aiResponse})
-}
-
-// PopGoAway atomically reads and clears the GoAway flag.
-func (s *SessionState) PopGoAway() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v := s.GoAway
-	s.GoAway = false
-	return v
 }
 
 // BuildVoiceTools returns the Gemini Live tool declarations (Google Search + delegate_to_assistant + search_nearby_places).
@@ -229,11 +171,12 @@ func FormatSessionSummary(turns []Turn) string {
 // ToolHandler executes a Gemini Live function call.
 type ToolHandler func(ctx context.Context, name string, args map[string]any) map[string]any
 
-// MakeToolHandler creates a ToolHandler with injected user coordinates, Gemini client for Maps Grounding, and background delegate callback.
+// MakeToolHandler creates a ToolHandler with injected user coordinates, Gemini client for Maps Grounding, and delegate callback.
+// The delegateFn is responsible for spawning and tracking any background goroutine using the provided context.
 func MakeToolHandler(
 	lat, lng *float64,
 	geminiClient *gemini.Client,
-	delegateFn func(request string),
+	delegateFn func(ctx context.Context, request string),
 	searchOverride func(ctx context.Context, lat, lng float64, placeType, customQuery string) map[string]any,
 ) ToolHandler {
 	return func(ctx context.Context, name string, args map[string]any) map[string]any {
@@ -247,7 +190,7 @@ func MakeToolHandler(
 					"error_message": "目前無法轉交任務",
 				}
 			}
-			go delegateFn(reqStr)
+			delegateFn(ctx, reqStr)
 			return map[string]any{
 				"status":  "accepted",
 				"message": "任務已受理，結果將推送到 LINE 聊天室",
@@ -288,225 +231,6 @@ func MakeToolHandler(
 			return map[string]any{
 				"status":        "error",
 				"error_message": fmt.Sprintf("未知的工具：%s", name),
-			}
-		}
-	}
-}
-
-// BrowserToGemini relays PCM audio and control events from the browser WebSocket to the Gemini Live WebSocket.
-func BrowserToGemini(browserWS, geminiWS *websocket.Conn, state *SessionState) {
-	for {
-		msgType, data, err := browserWS.ReadMessage()
-		if err != nil {
-			return
-		}
-		if msgType == websocket.BinaryMessage && len(data) > 0 {
-			payload := map[string]any{
-				"realtimeInput": map[string]any{
-					"audio": map[string]any{
-						"data":     base64.StdEncoding.EncodeToString(data),
-						"mimeType": "audio/pcm;rate=16000",
-					},
-				},
-			}
-			if err := geminiWS.WriteJSON(payload); err != nil {
-				slog.Error("BrowserToGemini WriteJSON audio error", "error", err)
-				return
-			}
-		} else if msgType == websocket.TextMessage {
-			var event map[string]any
-			if err := json.Unmarshal(data, &event); err != nil {
-				continue
-			}
-			etype, _ := event["type"].(string)
-			switch etype {
-			case "start_of_speech":
-				if !state.Handsfree {
-					_ = geminiWS.WriteJSON(map[string]any{
-						"realtimeInput": map[string]any{
-							"activityStart": map[string]any{},
-						},
-					})
-				}
-			case "end_of_speech":
-				if !state.Handsfree {
-					_ = geminiWS.WriteJSON(map[string]any{
-						"realtimeInput": map[string]any{
-							"activityEnd": map[string]any{},
-						},
-					})
-				}
-			case "text":
-				text, _ := event["text"].(string)
-				text = strings.TrimSpace(text)
-				if text != "" {
-					_ = geminiWS.WriteJSON(map[string]any{
-						"realtimeInput": map[string]any{
-							"text": text,
-						},
-					})
-				}
-			case "interrupt":
-				state.SetInterrupted(true)
-			}
-		}
-	}
-}
-
-// GeminiToBrowser relays Gemini Live server events back to the browser WebSocket and handles tool calls.
-func GeminiToBrowser(
-	ctx context.Context,
-	browserWS, geminiWS *websocket.Conn,
-	state *SessionState,
-	pushFn func(userSpeech, aiResponse string),
-	toolHandler ToolHandler,
-) {
-	var aiTextAccum []string
-	var userTextAccum []string
-	turnInterrupted := false
-
-	for {
-		_, msgBytes, err := geminiWS.ReadMessage()
-		if err != nil {
-			return
-		}
-
-		var raw map[string]any
-		if err := json.Unmarshal(msgBytes, &raw); err != nil {
-			continue
-		}
-
-		if _, ok := raw["setupComplete"]; ok {
-			continue
-		}
-
-		// 1. SessionResumptionUpdate
-		if sru, ok := raw["sessionResumptionUpdate"].(map[string]any); ok {
-			resumable, _ := sru["resumable"].(bool)
-			newHandle, _ := sru["newHandle"].(string)
-			if newHandle == "" {
-				newHandle, _ = sru["new_handle"].(string)
-			}
-			if resumable && newHandle != "" {
-				state.SetResumeHandle(newHandle)
-			}
-		}
-
-		// 2. GoAway
-		if _, hasGoAway := raw["goAway"]; hasGoAway {
-			state.mu.Lock()
-			state.GoAway = true
-			state.mu.Unlock()
-			return
-		}
-		if _, hasGoAway := raw["go_away"]; hasGoAway {
-			state.mu.Lock()
-			state.GoAway = true
-			state.mu.Unlock()
-			return
-		}
-
-		// 3. ServerContent
-		if sc, ok := raw["serverContent"].(map[string]any); ok {
-			if modelTurn, ok := sc["modelTurn"].(map[string]any); ok {
-				if parts, ok := modelTurn["parts"].([]any); ok {
-					for _, p := range parts {
-						pm, ok := p.(map[string]any)
-						if !ok {
-							continue
-						}
-						if inline, ok := pm["inlineData"].(map[string]any); ok {
-							b64, _ := inline["data"].(string)
-							if b64 != "" {
-								if audioBytes, err := base64.StdEncoding.DecodeString(b64); err == nil && len(audioBytes) > 0 {
-									_ = browserWS.WriteMessage(websocket.BinaryMessage, audioBytes)
-								}
-							}
-						}
-					}
-				}
-			}
-
-			if outTrans, ok := sc["outputTranscription"].(map[string]any); ok {
-				t, _ := outTrans["text"].(string)
-				if t != "" {
-					aiTextAccum = append(aiTextAccum, t)
-					_ = browserWS.WriteJSON(map[string]string{
-						"type": "text_chunk",
-						"text": t,
-					})
-				}
-			}
-
-			if inTrans, ok := sc["inputTranscription"].(map[string]any); ok {
-				t, _ := inTrans["text"].(string)
-				if t != "" {
-					userTextAccum = append(userTextAccum, t)
-					_ = browserWS.WriteJSON(map[string]string{
-						"type": "user_transcript",
-						"text": strings.Join(userTextAccum, ""),
-					})
-				}
-			}
-
-			if inter, _ := sc["interrupted"].(bool); inter {
-				turnInterrupted = true
-				_ = browserWS.WriteJSON(map[string]string{
-					"type": "interrupted",
-				})
-			}
-
-			if tc, _ := sc["turnComplete"].(bool); tc {
-				if turnInterrupted || state.IsInterrupted() {
-					turnInterrupted = false
-					state.SetInterrupted(false)
-					aiTextAccum = nil
-					userTextAccum = nil
-				} else {
-					_ = browserWS.WriteJSON(map[string]string{
-						"type": "turn_complete",
-					})
-					userSpeech := strings.TrimSpace(strings.Join(userTextAccum, ""))
-					if userSpeech == "" {
-						userSpeech = "（語音輸入）"
-					}
-					aiResponse := strings.TrimSpace(strings.Join(aiTextAccum, ""))
-					if aiResponse != "" && pushFn != nil {
-						pushFn(userSpeech, aiResponse)
-					}
-					aiTextAccum = nil
-					userTextAccum = nil
-				}
-			}
-		}
-
-		// 4. ToolCall
-		if tc, ok := raw["toolCall"].(map[string]any); ok && toolHandler != nil {
-			if fcs, ok := tc["functionCalls"].([]any); ok && len(fcs) > 0 {
-				var funcResponses []map[string]any
-				for _, item := range fcs {
-					fc, ok := item.(map[string]any)
-					if !ok {
-						continue
-					}
-					id, _ := fc["id"].(string)
-					name, _ := fc["name"].(string)
-					args, _ := fc["args"].(map[string]any)
-					if args == nil {
-						args = map[string]any{}
-					}
-					res := toolHandler(ctx, name, args)
-					funcResponses = append(funcResponses, map[string]any{
-						"id":       id,
-						"name":     name,
-						"response": res,
-					})
-				}
-				_ = geminiWS.WriteJSON(map[string]any{
-					"toolResponse": map[string]any{
-						"functionResponses": funcResponses,
-					},
-				})
 			}
 		}
 	}
