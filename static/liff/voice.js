@@ -4,7 +4,11 @@ import {
   createInitialState,
   canStreamAudio,
   transition,
-} from './state.js?v=5';
+} from './state.js?v=6';
+import {
+  reportBootError,
+  runBoot,
+} from './boot.js?v=6';
 
 // ── State & runtime handles ───────────────────────────────────────────────
 let state = createInitialState({
@@ -508,6 +512,10 @@ function sanitizeField(val, maxLen) {
 }
 
 function reportClientError(where, err) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    reportBootError(where, err);
+    return;
+  }
   const name = err && err.name ? err.name : 'Error';
   const message = err && err.message ? err.message : String(err || '');
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
@@ -517,17 +525,6 @@ function reportClientError(where, err) {
     name: sanitizeField(name, 64),
     message: sanitizeField(message, 256),
     ua: sanitizeField(ua, 256),
-  });
-}
-
-// ── Geolocation ───────────────────────────────────────────────────────────
-function getLocation() {
-  return new Promise((resolve) => {
-    if (!navigator.geolocation) return resolve({});
-    navigator.geolocation.getCurrentPosition(
-      (pos) => resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
-      () => resolve({})
-    );
   });
 }
 
@@ -686,19 +683,18 @@ function setupControls() {
 window.addEventListener('load', async () => {
   setupControls();
   renderUI(state);
-  try {
-    await liff.init({ liffId: window.LIFF_ID });
-    if (!liff.isLoggedIn()) {
-      liff.login();
-      return;
-    }
-    const profile = await liff.getProfile();
-    userId = profile.userId;
-    const loc = await getLocation();
-    userLat = loc.lat || null;
-    userLng = loc.lng || null;
-    dispatch({ type: 'CONNECT' });
-  } catch (e) {
-    showError('初始化失敗：' + (e && e.message ? e.message : String(e)));
-  }
+  await runBoot({
+    liff: typeof liff !== 'undefined' ? liff : null,
+    liffId: window.LIFF_ID,
+    geolocation: typeof navigator !== 'undefined' ? navigator.geolocation : null,
+    setStatus,
+    showError,
+    reportError: (stage, err) => reportBootError(stage, err),
+    onConnect: ({ userId: uid, lat, lng }) => {
+      userId = uid;
+      userLat = lat;
+      userLng = lng;
+      dispatch({ type: 'CONNECT' });
+    },
+  });
 });
