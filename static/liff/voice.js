@@ -1,27 +1,36 @@
-// ── State ─────────────────────────────────────────────────────────────────
-const STATE = { IDLE: 'idle', RECORDING: 'recording', SPEAKING: 'speaking' };
-let currentState = STATE.IDLE;
+import {
+  PHASE,
+  MAX_RECONNECT_FAILURES,
+  createInitialState,
+  canStreamAudio,
+  transition,
+} from './state.js?v=5';
+
+// ── State & runtime handles ───────────────────────────────────────────────
+let state = createInitialState({
+  online: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+  hidden: typeof document !== 'undefined' ? Boolean(document.hidden) : false,
+});
+
 let ws = null;
-let handsfreeEnabled = false;
-// 免持 VAD 靈敏度：null = 預設，'low' = 吵雜環境（降低誤觸發）
-let vadSensitivity = null;
-let audioStreamer = null;
-let audioPlayer = null;
+let wsConnectionId = 0;
 let userId = null;
 let userLat = null;
 let userLng = null;
+let reconnectTimer = null;
+let stabilityTimer = null;
+let errorToastTimer = null;
+
 let currentAiBubble = null;
 let currentUserBubble = null;
-let aiTextAccum = [];
-let connectAttempt = 0;
-// 切換 PTT/免持需要重連（VAD 設定在連線時決定）
-let modeSwitching = false;
 
-// ── DOM refs ───────────────────────────────────────────────────────────────
+// ── DOM refs ──────────────────────────────────────────────────────────────
 const micBtn = document.getElementById('mic-btn');
+const reconnectBtn = document.getElementById('reconnect-btn');
 const statusText = document.getElementById('status-text');
 const chat = document.getElementById('chat');
 const emptyHint = document.getElementById('empty-hint');
+const handsfreeToggle = document.getElementById('handsfree-toggle');
 const handsfreeSwitch = document.getElementById('handsfree-switch');
 const handsfreeWarning = document.getElementById('handsfree-warning');
 const errorToast = document.getElementById('error-toast');
@@ -29,25 +38,489 @@ const textInput = document.getElementById('text-input');
 const sendBtn = document.getElementById('send-btn');
 const vadBtn = document.getElementById('vad-btn');
 
-// ── Entry point ────────────────────────────────────────────────────────────
-window.addEventListener('load', async () => {
-  try {
-    await liff.init({ liffId: window.LIFF_ID });
-    if (!liff.isLoggedIn()) { liff.login(); return; }
-    const profile = await liff.getProfile();
-    userId = profile.userId;
-    const loc = await getLocation();
-    userLat = loc.lat || null;
-    userLng = loc.lng || null;
-    audioPlayer = new AudioPlayer();
-    await connectWebSocket();
-    setupMicButton();
-  } catch (e) {
-    showError('初始化失敗：' + e.message);
+// ── AudioStreamer (16kHz PCM capture via AudioWorklet) ────────────────────
+class AudioStreamer {
+  constructor(onAudioChunk) {
+    this.onAudioChunk = onAudioChunk;
+    this.audioContext = null;
+    this.workletNode = null;
+    this.mediaStream = null;
+    this.stopped = false;
   }
-});
 
-// ── Geolocation ────────────────────────────────────────────────────────────
+  async start() {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        sampleRate: 16000,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+      video: false,
+    });
+    if (this.stopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    this.mediaStream = stream;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx({ sampleRate: 16000 });
+    if (this.stopped) {
+      ctx.close().catch(() => {});
+      this.stop();
+      return;
+    }
+    this.audioContext = ctx;
+
+    await ctx.audioWorklet.addModule(
+      '/static/liff/audio-processors/capture.worklet.js'
+    );
+    if (this.stopped) {
+      this.stop();
+      return;
+    }
+
+    const worklet = new AudioWorkletNode(ctx, 'audio-capture-processor');
+    worklet.port.onmessage = (event) => {
+      if (this.stopped) return;
+      if (!event.data || event.data.type !== 'audio') return;
+      this.onAudioChunk(event.data.data);
+    };
+    this.workletNode = worklet;
+
+    const source = ctx.createMediaStreamSource(stream);
+    source.connect(worklet);
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.workletNode) {
+      try { this.workletNode.disconnect(); } catch {}
+      this.workletNode = null;
+    }
+    if (this.audioContext) {
+      this.audioContext.close().catch(() => {});
+      this.audioContext = null;
+    }
+    if (this.mediaStream) {
+      this.mediaStream.getTracks().forEach((t) => t.stop());
+      this.mediaStream = null;
+    }
+  }
+}
+
+// ── MicController (single place acquiring & releasing mic) ────────────────
+class MicController {
+  constructor() {
+    this.activeStreamer = null;
+    this.activeToken = null;
+    this.inFlight = new Map(); // micToken -> AudioStreamer
+  }
+
+  async acquire(micToken) {
+    // Release any previous active mic before acquiring a new one.
+    this.releaseActive();
+
+    const streamer = new AudioStreamer((float32) => {
+      if (!canStreamAudio(state)) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const int16 = new Int16Array(float32.length);
+      for (let i = 0; i < float32.length; i++) {
+        int16[i] = Math.max(-32768, Math.min(32767, float32[i] * 32768));
+      }
+      ws.send(int16.buffer);
+    });
+
+    this.inFlight.set(micToken, streamer);
+    try {
+      await streamer.start();
+    } catch (err) {
+      streamer.stop();
+      this.inFlight.delete(micToken);
+      dispatch({ type: 'MIC_ERROR', micToken, error: err });
+      return;
+    }
+
+    // If released while awaiting getUserMedia/addModule, clean up and exit.
+    if (!this.inFlight.has(micToken) || streamer.stopped) {
+      streamer.stop();
+      this.inFlight.delete(micToken);
+      return;
+    }
+
+    this.inFlight.delete(micToken);
+    this.activeStreamer = streamer;
+    this.activeToken = micToken;
+    dispatch({ type: 'MIC_ACQUIRED', micToken });
+  }
+
+  release(micToken) {
+    if (typeof micToken === 'number') {
+      const pending = this.inFlight.get(micToken);
+      if (pending) {
+        pending.stop();
+        this.inFlight.delete(micToken);
+      }
+      if (this.activeToken === micToken) {
+        this.releaseActive();
+      }
+      return;
+    }
+
+    // Release all in-flight and active streamers.
+    for (const s of this.inFlight.values()) {
+      s.stop();
+    }
+    this.inFlight.clear();
+    this.releaseActive();
+  }
+
+  releaseActive() {
+    if (this.activeStreamer) {
+      this.activeStreamer.stop();
+      this.activeStreamer = null;
+      this.activeToken = null;
+    }
+  }
+}
+
+// ── AudioPlayer (24kHz PCM playback via AudioWorklet) ─────────────────────
+class AudioPlayer {
+  constructor() {
+    this.audioContext = null;
+    this.workletNode = null;
+    this.initPromise = null;
+  }
+
+  async init() {
+    if (this.workletNode) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AudioCtx({ sampleRate: 24000 });
+        await ctx.audioWorklet.addModule(
+          '/static/liff/audio-processors/playback.worklet.js'
+        );
+        const node = new AudioWorkletNode(ctx, 'pcm-processor');
+        node.connect(ctx.destination);
+        this.audioContext = ctx;
+        this.workletNode = node;
+      })().catch((err) => {
+        this.initPromise = null;
+        throw err;
+      });
+    }
+    await this.initPromise;
+  }
+
+  async play24kPCM(arrayBuffer) {
+    await this.init();
+    if (this.audioContext.state === 'suspended') {
+      await this.audioContext.resume();
+    }
+    const int16 = new Int16Array(arrayBuffer);
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) {
+      float32[i] = int16[i] / 32768;
+    }
+    this.workletNode.port.postMessage(float32);
+  }
+
+  interrupt() {
+    if (this.workletNode) {
+      this.workletNode.port.postMessage('interrupt');
+    }
+  }
+}
+
+// ── WakeLockController (feature-detected screen wake lock) ────────────────
+class WakeLockController {
+  constructor() {
+    this.sentinel = null;
+    this.wanted = false;
+    this.requestId = 0;
+  }
+
+  async acquire() {
+    this.wanted = true;
+    if (this.sentinel) return;
+    if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+      return;
+    }
+    const reqId = ++this.requestId;
+    try {
+      const sentinel = await navigator.wakeLock.request('screen');
+      // If release() was called (or a newer request superseded this one) while
+      // request() was in flight, immediately release the late-arriving sentinel.
+      if (!this.wanted || reqId !== this.requestId) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      this.sentinel = sentinel;
+      sentinel.addEventListener('release', () => {
+        if (this.sentinel === sentinel) this.sentinel = null;
+      });
+    } catch {
+      // Wake Lock may be denied by battery saver or browser policy; non-fatal.
+    }
+  }
+
+  release() {
+    this.wanted = false;
+    this.requestId++;
+    if (this.sentinel) {
+      const s = this.sentinel;
+      this.sentinel = null;
+      s.release().catch(() => {});
+    }
+  }
+}
+
+const micController = new MicController();
+const audioPlayer = new AudioPlayer();
+const wakeLockController = new WakeLockController();
+
+// ── State machine dispatcher & effect runner ──────────────────────────────
+function dispatch(event) {
+  const result = transition(state, event);
+  state = result.state;
+  renderUI(state);
+  for (const effect of result.effects) {
+    runEffect(effect);
+  }
+}
+
+function runEffect(effect) {
+  switch (effect.type) {
+    case 'open_ws':
+      openWebSocket(effect.connectionId);
+      break;
+    case 'close_ws':
+      closeWebSocket(effect.connectionId);
+      break;
+    case 'send_init':
+      sendJSON({
+        type: 'init',
+        user_id: userId || '',
+        id_token: getLiffIDToken(),
+        lat: userLat,
+        lng: userLng,
+        handsfree: Boolean(effect.handsfree),
+        vad_sensitivity: effect.vadSensitivity,
+      });
+      break;
+    case 'send_json':
+      sendJSON(effect.payload);
+      break;
+    case 'acquire_mic':
+      micController.acquire(effect.micToken);
+      break;
+    case 'release_mic':
+      micController.release(effect.micToken);
+      break;
+    case 'play_audio':
+      audioPlayer.play24kPCM(effect.data).catch((err) => {
+        reportClientError('audio_player', err);
+      });
+      break;
+    case 'interrupt_playback':
+      audioPlayer.interrupt();
+      break;
+    case 'acquire_wake_lock':
+      wakeLockController.acquire();
+      break;
+    case 'release_wake_lock':
+      wakeLockController.release();
+      break;
+    case 'schedule_reconnect':
+      clearReconnectTimer();
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        dispatch({ type: 'RECONNECT_TIMER' });
+      }, effect.delayMs);
+      break;
+    case 'cancel_reconnect_timer':
+      clearReconnectTimer();
+      break;
+    case 'schedule_stability_reset':
+      clearStabilityTimer();
+      stabilityTimer = setTimeout(() => {
+        stabilityTimer = null;
+        dispatch({ type: 'STABILITY_REACHED', connectionId: effect.connectionId });
+      }, effect.delayMs);
+      break;
+    case 'cancel_stability_timer':
+      clearStabilityTimer();
+      break;
+    case 'start_user_bubble':
+      currentUserBubble = addBubble('user', effect.text);
+      break;
+    case 'finalize_user_bubble_pending':
+      if (currentUserBubble && currentUserBubble.textContent === '🎤 說話中...') {
+        currentUserBubble.textContent = '…';
+      }
+      break;
+    case 'add_user_bubble':
+      addBubble('user', effect.text);
+      break;
+    case 'set_user_transcript':
+      if (!currentUserBubble) currentUserBubble = addBubble('user', '');
+      currentUserBubble.textContent = effect.text;
+      chat.scrollTop = chat.scrollHeight;
+      break;
+    case 'append_ai_text':
+      if (!currentAiBubble) currentAiBubble = addBubble('ai', '');
+      appendToBubble(currentAiBubble, effect.text);
+      break;
+    case 'clear_ai_bubble':
+      currentAiBubble = null;
+      break;
+    case 'reset_turn_bubbles':
+      currentAiBubble = null;
+      currentUserBubble = null;
+      break;
+    case 'clear_text_input':
+      textInput.value = '';
+      break;
+    case 'show_error':
+      showError(effect.message);
+      break;
+    case 'report_client_error':
+      reportClientError(effect.where, effect.error);
+      break;
+    default:
+      break;
+  }
+}
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function clearStabilityTimer() {
+  if (stabilityTimer !== null) {
+    clearTimeout(stabilityTimer);
+    stabilityTimer = null;
+  }
+}
+
+// ── WebSocket management ──────────────────────────────────────────────────
+function openWebSocket(connectionId) {
+  closeWebSocket();
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const wsUrl = `${proto}://${location.host}/ws/voice/${encodeURIComponent(userId || 'anon')}`;
+  const socket = new WebSocket(wsUrl);
+  socket.binaryType = 'arraybuffer';
+  ws = socket;
+  wsConnectionId = connectionId;
+
+  socket.onopen = () => {
+    dispatch({ type: 'WS_OPEN', connectionId });
+  };
+
+  socket.onmessage = (evt) => {
+    if (evt.data instanceof ArrayBuffer) {
+      dispatch({ type: 'SERVER_AUDIO', connectionId, data: evt.data });
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(evt.data);
+    } catch {
+      return;
+    }
+    switch (msg.type) {
+      case 'ready':
+        dispatch({ type: 'SERVER_READY', connectionId });
+        break;
+      case 'user_transcript':
+        dispatch({ type: 'SERVER_USER_TRANSCRIPT', connectionId, text: msg.text || '' });
+        break;
+      case 'text_chunk':
+        dispatch({ type: 'SERVER_TEXT_CHUNK', connectionId, text: msg.text || '' });
+        break;
+      case 'interrupted':
+        dispatch({ type: 'SERVER_INTERRUPTED', connectionId });
+        break;
+      case 'turn_complete':
+        dispatch({ type: 'SERVER_TURN_COMPLETE', connectionId });
+        break;
+      case 'session_reset':
+        dispatch({ type: 'SERVER_SESSION_RESET', connectionId, reason: msg.reason || '' });
+        break;
+      case 'error':
+        dispatch({
+          type: 'SERVER_ERROR',
+          connectionId,
+          message: msg.message || '語音服務發生錯誤',
+          fatal: Boolean(msg.fatal),
+        });
+        break;
+      default:
+        break;
+    }
+  };
+
+  socket.onerror = () => {};
+
+  socket.onclose = () => {
+    if (ws === socket) {
+      ws = null;
+    }
+    dispatch({ type: 'WS_CLOSE', connectionId });
+  };
+}
+
+function closeWebSocket(expectedConnectionId) {
+  if (!ws) return;
+  if (typeof expectedConnectionId === 'number' && wsConnectionId !== expectedConnectionId) {
+    return;
+  }
+  const socket = ws;
+  ws = null;
+  try {
+    socket.close();
+  } catch {}
+}
+
+function sendJSON(payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {}
+}
+
+function getLiffIDToken() {
+  try {
+    return (typeof liff !== 'undefined' && typeof liff.getIDToken === 'function' && liff.getIDToken()) || '';
+  } catch {
+    return '';
+  }
+}
+
+// ── Client error reporting (clipped, newlines stripped) ───────────────────
+function sanitizeField(val, maxLen) {
+  return String(val || '').replace(/[\r\n]+/g, ' ').slice(0, maxLen);
+}
+
+function reportClientError(where, err) {
+  const name = err && err.name ? err.name : 'Error';
+  const message = err && err.message ? err.message : String(err || '');
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  sendJSON({
+    type: 'client_error',
+    where: sanitizeField(where, 64),
+    name: sanitizeField(name, 64),
+    message: sanitizeField(message, 256),
+    ua: sanitizeField(ua, 256),
+  });
+}
+
+// ── Geolocation ───────────────────────────────────────────────────────────
 function getLocation() {
   return new Promise((resolve) => {
     if (!navigator.geolocation) return resolve({});
@@ -58,351 +531,66 @@ function getLocation() {
   });
 }
 
-// ── WebSocket to server ────────────────────────────────────────────────────
-async function connectWebSocket() {
-  setStatus('連線中...');
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsUrl = `${proto}://${location.host}/ws/voice/${encodeURIComponent(userId)}`;
-  ws = new WebSocket(wsUrl);
-  ws.binaryType = 'arraybuffer';
+// ── UI rendering ──────────────────────────────────────────────────────────
+function renderUI(s) {
+  handsfreeSwitch.classList.toggle('on', s.handsfree);
+  handsfreeWarning.classList.toggle('visible', s.handsfree);
+  vadBtn.classList.toggle('on', s.vadSensitivity === 'low');
 
-  ws.onopen = () => {
-    ws.send(JSON.stringify({
-      type: 'init', user_id: userId, lat: userLat, lng: userLng,
-      handsfree: handsfreeEnabled,
-      vad_sensitivity: vadSensitivity,
-    }));
-    setStatus('已連線，準備說話');
-    connectAttempt = 0;
-    // 免持模式重連完成後自動恢復錄音
-    if (handsfreeEnabled && currentState === STATE.IDLE) startHandsfreeRecording();
-  };
+  const showReconnect = s.phase === PHASE.FAILED || s.phase === PHASE.OFFLINE;
+  reconnectBtn.classList.toggle('visible', showReconnect);
 
-  ws.onmessage = (evt) => handleServerMessage(evt);
-
-  ws.onerror = () => {};
-
-  ws.onclose = () => {
-    if (modeSwitching) {
-      modeSwitching = false;
-      connectWebSocket();
-      return;
-    }
-    if (connectAttempt < 3) {
-      connectAttempt++;
-      setStatus(`連線中斷，重連中… (${connectAttempt}/3)`);
-      setTimeout(connectWebSocket, 2000);
-    } else {
-      setStatus('連線失敗');
-      showError('連線已中斷，請重新整理頁面');
-    }
-  };
-}
-
-// ── Server message handler ─────────────────────────────────────────────────
-function handleServerMessage(evt) {
-  // Binary = PCM audio from AI
-  if (evt.data instanceof ArrayBuffer) {
-    if (currentState !== STATE.SPEAKING) {
-      setState(STATE.SPEAKING);
-      if (!currentAiBubble) currentAiBubble = addBubble('ai', '');
-    }
-    audioPlayer.play24kPCM(evt.data).catch(console.error);
-    return;
-  }
-
-  let msg;
-  try { msg = JSON.parse(evt.data); } catch { return; }
-
-  if (msg.type === 'user_transcript') {
-    // 使用者語音的即時轉錄（後端送累積全文，直接取代氣泡內容）
-    if (!currentUserBubble) currentUserBubble = addBubble('user', '');
-    currentUserBubble.textContent = msg.text;
-    chat.scrollTop = chat.scrollHeight;
-
-  } else if (msg.type === 'text_chunk') {
-    aiTextAccum.push(msg.text);
-    if (!currentAiBubble) {
-      if (currentState !== STATE.SPEAKING) setState(STATE.SPEAKING);
-      currentAiBubble = addBubble('ai', '');
-    }
-    appendToBubble(currentAiBubble, msg.text);
-
-  } else if (msg.type === 'interrupted') {
-    // Gemini 偵測到使用者插話（免持 barge-in）：立即停止播放、丟棄殘留音訊
-    audioPlayer.interrupt();
-    currentAiBubble = null;
-    aiTextAccum = [];
-    setState(handsfreeEnabled ? STATE.RECORDING : STATE.IDLE);
-
-  } else if (msg.type === 'turn_complete') {
-    aiTextAccum = [];
-    currentAiBubble = null;
-    currentUserBubble = null;
-    setState(STATE.IDLE);
-
-  } else if (msg.type === 'error') {
-    showError(msg.message || '語音服務發生錯誤');
-    setState(STATE.IDLE);
-  }
-}
-
-// ── AudioStreamer (AudioWorkletNode, 16kHz capture) ────────────────────────
-class AudioStreamer {
-  constructor() {
-    this.audioContext = null;
-    this.workletNode = null;
-    this.mediaStream = null;
-    this.isStreaming = false;
-  }
-
-  async start() {
-    this.mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        sampleRate: 16000,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
-
-    this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
-      sampleRate: 16000,
-    });
-
-    await this.audioContext.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js'
-    );
-
-    this.workletNode = new AudioWorkletNode(this.audioContext, 'audio-capture-processor');
-    this.workletNode.port.onmessage = (event) => {
-      if (!this.isStreaming) return;
-      if (event.data.type !== 'audio') return;
-
-      // Float32 → Int16 → send as binary
-      const float32 = event.data.data;
-      const int16 = new Int16Array(float32.length);
-      for (let i = 0; i < float32.length; i++) {
-        int16[i] = Math.max(-32768, Math.min(32767, float32[i] * 32768));
-      }
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(int16.buffer);
-      }
-    };
-
-    const source = this.audioContext.createMediaStreamSource(this.mediaStream);
-    source.connect(this.workletNode);
-    this.isStreaming = true;
-  }
-
-  stop() {
-    this.isStreaming = false;
-    if (this.workletNode) { this.workletNode.disconnect(); this.workletNode = null; }
-    if (this.audioContext) { this.audioContext.close(); this.audioContext = null; }
-    if (this.mediaStream) { this.mediaStream.getTracks().forEach(t => t.stop()); this.mediaStream = null; }
-  }
-}
-
-// ── AudioPlayer (AudioWorkletNode, 24kHz playback) ─────────────────────────
-class AudioPlayer {
-  constructor() {
-    this.audioContext = null;
-    this.workletNode = null;
-    this.isInitialized = false;
-  }
-
-  async init() {
-    if (this.isInitialized) return;
-    this.audioContext = new (window.AudioContext || window.webkitAudioContext)({
-      sampleRate: 24000,  // Gemini outputs 24kHz PCM
-    });
-    await this.audioContext.audioWorklet.addModule(
-      '/static/liff/audio-processors/playback.worklet.js'
-    );
-    this.workletNode = new AudioWorkletNode(this.audioContext, 'pcm-processor');
-    this.workletNode.connect(this.audioContext.destination);
-    this.isInitialized = true;
-  }
-
-  async play24kPCM(arrayBuffer) {
-    await this.init();
-    if (this.audioContext.state === 'suspended') await this.audioContext.resume();
-
-    const int16 = new Int16Array(arrayBuffer);
-    const float32 = new Float32Array(int16.length);
-    for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
-    this.workletNode.port.postMessage(float32);
-  }
-
-  interrupt() {
-    if (this.workletNode) this.workletNode.port.postMessage('interrupt');
-  }
-}
-
-// ── Push-to-talk button ───────────────────────────────────────────────────
-function setupMicButton() {
-  const onPressStart = async (e) => {
-    e.preventDefault();
-
-    if (currentState === STATE.SPEAKING) {
-      // Interrupt AI playback
-      audioPlayer.interrupt();
-      aiTextAccum = [];
-      currentAiBubble = null;
-      currentUserBubble = null;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'interrupt' }));
-      }
-      setState(STATE.IDLE);
-      return;
-    }
-
-    if (currentState !== STATE.IDLE || handsfreeEnabled) return;
-
-    setState(STATE.RECORDING);
-    currentUserBubble = addBubble('user', '🎤 說話中...');
-
-    // PTT：自動 VAD 已停用，按下時顯式標記說話開始
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'start_of_speech' }));
-    }
-
-    try {
-      audioStreamer = new AudioStreamer();
-      await audioStreamer.start();
-    } catch {
-      showError('請允許麥克風權限才能使用語音功能');
-      // 已送出 start_of_speech，必須補上結束信號關閉 activity
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'end_of_speech' }));
-      }
-      setState(STATE.IDLE);
-      return;
-    }
-
-    // Race: user released before getUserMedia resolved
-    if (currentState !== STATE.RECORDING) {
-      audioStreamer.stop();
-      audioStreamer = null;
-    }
-  };
-
-  const onPressEnd = (e) => {
-    e.preventDefault();
-    if (currentState !== STATE.RECORDING) return;
-
-    if (audioStreamer) { audioStreamer.stop(); audioStreamer = null; }
-
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'end_of_speech' }));
-    }
-
-    // 轉錄結果稍後由 user_transcript 事件補上；先顯示等待狀態
-    if (currentUserBubble && currentUserBubble.textContent === '🎤 說話中...') {
-      currentUserBubble.textContent = '…';
-    }
-    setState(STATE.SPEAKING);
-  };
-
-  micBtn.addEventListener('mousedown', onPressStart);
-  micBtn.addEventListener('mouseup', onPressEnd);
-  micBtn.addEventListener('touchstart', onPressStart, { passive: false });
-  micBtn.addEventListener('touchend', onPressEnd, { passive: false });
-
-  // Hands-free toggle
-  handsfreeSwitch.addEventListener('click', toggleHandsfree);
-
-  // 文字輸入 fallback（不方便說話的場合）
-  sendBtn.addEventListener('click', sendTextMessage);
-  textInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); sendTextMessage(); }
-  });
-}
-
-// ── Text input fallback ────────────────────────────────────────────────────
-function sendTextMessage() {
-  const text = textInput.value.trim();
-  if (!text) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) {
-    showError('尚未連線，請稍候再試');
-    return;
-  }
-  if (currentState === STATE.RECORDING) return;
-  ws.send(JSON.stringify({ type: 'text', text }));
-  addBubble('user', text);
-  textInput.value = '';
-  setState(STATE.SPEAKING);
-}
-
-// ── VAD sensitivity (hands-free noisy environment) ─────────────────────────
-function toggleVadSensitivity() {
-  vadSensitivity = vadSensitivity === 'low' ? null : 'low';
-  vadBtn.classList.toggle('on', vadSensitivity === 'low');
-  // 靈敏度在連線時決定，免持模式下需要重連套用
-  if (handsfreeEnabled && ws && ws.readyState === WebSocket.OPEN) {
-    if (audioStreamer) { audioStreamer.stop(); audioStreamer = null; }
-    setState(STATE.IDLE);
-    modeSwitching = true;
-    ws.close();
-  }
-}
-
-// ── Hands-free mode ────────────────────────────────────────────────────────
-function toggleHandsfree() {
-  handsfreeEnabled = !handsfreeEnabled;
-  handsfreeSwitch.classList.toggle('on', handsfreeEnabled);
-  handsfreeWarning.classList.toggle('visible', handsfreeEnabled);
-
-  // VAD 模式在連線時決定（PTT 停用自動 VAD / 免持啟用），切換必須重連。
-  // 重連完成後 onopen 會在免持模式自動恢復錄音。
-  if (audioStreamer) { audioStreamer.stop(); audioStreamer = null; }
-  setState(STATE.IDLE);
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    modeSwitching = true;
-    ws.close();
-  }
-}
-
-async function startHandsfreeRecording() {
-  if (currentState !== STATE.IDLE) return;
-  setState(STATE.RECORDING);
-  try {
-    audioStreamer = new AudioStreamer();
-    await audioStreamer.start();
-  } catch {
-    showError('請允許麥克風權限才能使用語音功能');
-    setState(STATE.IDLE);
-    handsfreeEnabled = false;
-    handsfreeSwitch.classList.remove('on');
-    handsfreeWarning.classList.remove('visible');
-  }
-}
-
-function stopHandsfreeRecording() {
-  if (audioStreamer) { audioStreamer.stop(); audioStreamer = null; }
-  setState(STATE.IDLE);
-}
-
-// ── UI helpers ─────────────────────────────────────────────────────────────
-function setState(newState) {
-  currentState = newState;
   micBtn.className = '';
-  if (newState === STATE.RECORDING) {
-    micBtn.classList.add('recording');
-    micBtn.textContent = '🎤';
-    setStatus('● 錄音中，放開送出');
-  } else if (newState === STATE.SPEAKING) {
-    micBtn.classList.add('speaking');
-    micBtn.textContent = '🔊';
-    setStatus('🔊 AI 說話中，點擊打斷');
-  } else {
-    micBtn.textContent = '🎤';
-    setStatus(handsfreeEnabled ? '🟢 免持模式' : '待機中');
+  switch (s.phase) {
+    case PHASE.RECORDING:
+      micBtn.classList.add('recording');
+      micBtn.textContent = '🎤';
+      setStatus(s.handsfree ? '🟢 免持聆聽中' : '● 錄音中，放開送出');
+      break;
+    case PHASE.AI_SPEAKING:
+      micBtn.classList.add('speaking');
+      micBtn.textContent = '🔊';
+      setStatus('🔊 AI 說話中，點擊打斷');
+      break;
+    case PHASE.READY:
+      micBtn.textContent = '🎤';
+      setStatus(s.handsfree ? '🟢 免持模式' : '待機中');
+      break;
+    case PHASE.CONNECTING:
+      micBtn.classList.add('disabled');
+      micBtn.textContent = '🎤';
+      setStatus(
+        s.reconnectAttempt > 0
+          ? `連線中斷，重連中… (${s.reconnectAttempt}/${MAX_RECONNECT_FAILURES})`
+          : '連線中...'
+      );
+      break;
+    case PHASE.RESETTING:
+      micBtn.classList.add('disabled');
+      micBtn.textContent = '🎤';
+      setStatus('重新建立語音連線中...');
+      break;
+    case PHASE.OFFLINE:
+      micBtn.classList.add('disabled');
+      micBtn.textContent = '🎤';
+      setStatus('網路已離線');
+      break;
+    case PHASE.FAILED:
+      micBtn.classList.add('disabled');
+      micBtn.textContent = '🎤';
+      setStatus('連線失敗');
+      break;
+    default:
+      micBtn.classList.add('disabled');
+      micBtn.textContent = '🎤';
+      setStatus('初始化中...');
+      break;
   }
 }
 
-function setStatus(text) { statusText.textContent = text; }
+function setStatus(text) {
+  statusText.textContent = text;
+}
 
 function addBubble(type, text) {
   if (emptyHint) emptyHint.style.display = 'none';
@@ -428,5 +616,89 @@ function appendToBubble(bubble, text) {
 function showError(msg) {
   errorToast.textContent = msg;
   errorToast.classList.add('visible');
-  setTimeout(() => errorToast.classList.remove('visible'), 4000);
+  if (errorToastTimer !== null) clearTimeout(errorToastTimer);
+  errorToastTimer = setTimeout(() => {
+    errorToast.classList.remove('visible');
+    errorToastTimer = null;
+  }, 4000);
 }
+
+// ── Event wiring ──────────────────────────────────────────────────────────
+function setupControls() {
+  const onPressStart = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    if (typeof micBtn.setPointerCapture === 'function' && typeof e.pointerId === 'number') {
+      try { micBtn.setPointerCapture(e.pointerId); } catch {}
+    }
+    dispatch({ type: 'PTT_START' });
+  };
+  const onPressEnd = (e) => {
+    e.preventDefault();
+    dispatch({ type: 'PTT_END' });
+  };
+
+  micBtn.addEventListener('pointerdown', onPressStart);
+  micBtn.addEventListener('pointerup', onPressEnd);
+  micBtn.addEventListener('pointercancel', onPressEnd);
+  micBtn.addEventListener('lostpointercapture', onPressEnd);
+
+  handsfreeToggle.addEventListener('click', () => {
+    dispatch({ type: 'TOGGLE_HANDSFREE' });
+  });
+
+  vadBtn.addEventListener('click', () => {
+    dispatch({ type: 'TOGGLE_VAD' });
+  });
+
+  reconnectBtn.addEventListener('click', () => {
+    dispatch({ type: 'MANUAL_RECONNECT' });
+  });
+
+  sendBtn.addEventListener('click', () => {
+    dispatch({ type: 'SEND_TEXT', text: textInput.value });
+  });
+  textInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      dispatch({ type: 'SEND_TEXT', text: textInput.value });
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    dispatch({ type: 'OFFLINE' });
+  });
+  window.addEventListener('online', () => {
+    dispatch({ type: 'ONLINE' });
+  });
+  document.addEventListener('visibilitychange', () => {
+    dispatch({ type: 'VISIBILITY_CHANGE', hidden: document.hidden });
+  });
+  window.addEventListener('error', (e) => {
+    reportClientError('window.error', e.error || e);
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    reportClientError('unhandledrejection', e.reason);
+  });
+}
+
+// ── Entry point ───────────────────────────────────────────────────────────
+window.addEventListener('load', async () => {
+  setupControls();
+  renderUI(state);
+  try {
+    await liff.init({ liffId: window.LIFF_ID });
+    if (!liff.isLoggedIn()) {
+      liff.login();
+      return;
+    }
+    const profile = await liff.getProfile();
+    userId = profile.userId;
+    const loc = await getLocation();
+    userLat = loc.lat || null;
+    userLng = loc.lng || null;
+    dispatch({ type: 'CONNECT' });
+  } catch (e) {
+    showError('初始化失敗：' + (e && e.message ? e.message : String(e)));
+  }
+});

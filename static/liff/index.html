@@ -224,6 +224,23 @@
       opacity: 0.5;
       cursor: default;
     }
+    #mic-btn.disabled {
+      background: #374151;
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    #reconnect-btn {
+      display: none;
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      border-radius: 18px;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 20px;
+      cursor: pointer;
+    }
+    #reconnect-btn.visible { display: inline-block; }
     @keyframes pulse-ring {
       0% { box-shadow: 0 0 0 0 rgba(220,38,38,0.4), 0 0 0 0 rgba(220,38,38,0.2); }
       70% { box-shadow: 0 0 0 12px rgba(220,38,38,0), 0 0 0 24px rgba(220,38,38,0); }
@@ -254,7 +271,7 @@
     <h1>🎤 AI 語音助手</h1>
     <div class="subtitle">Powered by Gemini Live</div>
   </div>
-  <div id="handsfree-toggle" onclick="toggleHandsfree()">
+  <div id="handsfree-toggle">
     <span>免持</span>
     <div id="handsfree-switch"></div>
   </div>
@@ -262,7 +279,7 @@
 
 <div id="handsfree-warning">
   ⚠ 免持模式開啟中，吵雜環境可能誤觸發
-  <button id="vad-btn" onclick="toggleVadSensitivity()">🔇 吵雜環境模式</button>
+  <button id="vad-btn">🔇 吵雜環境模式</button>
 </div>
 
 <div id="chat">
@@ -274,6 +291,7 @@
 
 <div id="controls">
   <div id="status-text">待機中</div>
+  <button id="reconnect-btn">重新連線</button>
   <button id="mic-btn">🎤</button>
   <div id="text-row">
     <input id="text-input" type="text" placeholder="不方便說話？輸入文字…"
@@ -288,6 +306,6 @@
 <script>
   window.LIFF_ID = "{{LIFF_ID}}";
 </script>
-<script src="/static/liff/voice.js?v=4"></script>
+<script type="module" src="/static/liff/voice.js?v=5"></script>
 </body>
 </html>
