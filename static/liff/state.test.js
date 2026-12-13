@@ -112,8 +112,14 @@ test('PTT happy path: press -> acquire -> release -> AI audio/text -> turn_compl
   assert.ok(hasEffect(rText.effects, 'append_ai_text', (e) => e.text === '你好'));
 
   const rDone = step(rText.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
-  assert.equal(rDone.state.phase, PHASE.READY);
-  assert.ok(hasEffect(rDone.effects, 'reset_turn_bubbles'));
+  assert.equal(rDone.state.phase, PHASE.AI_SPEAKING);
+  assert.ok(hasEffect(rDone.effects, 'schedule_speaking_watchdog'));
+  assert.ok(hasEffect(rDone.effects, 'clear_user_bubble'));
+  assert.equal(hasEffect(rDone.effects, 'reset_turn_bubbles'), false);
+
+  const rDrained = step(rDone.state, { type: 'PLAYBACK_DRAINED', turnId: rDone.state.turnId });
+  assert.equal(rDrained.state.phase, PHASE.READY);
+  assert.ok(hasEffect(rDrained.effects, 'cancel_speaking_watchdog'));
 });
 
 test('PTT barge-in: pressing mic during AI_SPEAKING interrupts and returns to READY', () => {
@@ -648,6 +654,7 @@ test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_o
     let pendingMicTokens = [];
     let wakeLockHeld = false;
     let reconnectScheduled = false;
+    let speakingWatchdogScheduled = false;
     let openPttEpoch = null;
 
     for (let stepIdx = 0; stepIdx < 120; stepIdx++) {
@@ -656,17 +663,17 @@ test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_o
       // Build candidate event pool
       const roll = rand();
       let event;
-      if (roll < 0.07) {
+      if (roll < 0.06) {
         event = { type: 'CONNECT', now };
-      } else if (roll < 0.14) {
+      } else if (roll < 0.12) {
         event = { type: 'WS_OPEN', connectionId: state.connectionId, now };
-      } else if (roll < 0.22) {
+      } else if (roll < 0.20) {
         event = { type: 'SERVER_READY', connectionId: state.connectionId, now };
-      } else if (roll < 0.30) {
+      } else if (roll < 0.27) {
         event = { type: 'PTT_START', now };
-      } else if (roll < 0.38) {
+      } else if (roll < 0.34) {
         event = { type: 'PTT_END', now };
-      } else if (roll < 0.46 && pendingMicTokens.length > 0) {
+      } else if (roll < 0.42 && pendingMicTokens.length > 0) {
         const idx = Math.floor(rand() * pendingMicTokens.length);
         const tok = pendingMicTokens.splice(idx, 1)[0];
         if (rand() < 0.85) {
@@ -675,25 +682,34 @@ test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_o
         } else {
           event = { type: 'MIC_ERROR', micToken: tok, error: { name: 'NotAllowedError', message: 'denied' }, now };
         }
-      } else if (roll < 0.52) {
-        event = { type: 'SERVER_AUDIO', connectionId: state.connectionId, data: new ArrayBuffer(4), now };
-      } else if (roll < 0.57) {
+      } else if (roll < 0.48) {
+        event = {
+          type: rand() < 0.5 ? 'SERVER_AUDIO' : 'SERVER_AUDIO_CHUNK',
+          connectionId: state.connectionId,
+          data: new ArrayBuffer(4),
+          now,
+        };
+      } else if (roll < 0.54) {
         event = { type: 'SERVER_TEXT_CHUNK', connectionId: state.connectionId, text: 'hi', now };
-      } else if (roll < 0.62) {
+      } else if (roll < 0.60) {
         event = { type: 'SERVER_TURN_COMPLETE', connectionId: state.connectionId, now };
-      } else if (roll < 0.66) {
+      } else if (roll < 0.65) {
+        event = { type: 'PLAYBACK_DRAINED', turnId: state.turnId, now };
+      } else if (roll < 0.69) {
+        event = { type: 'SPEAKING_WATCHDOG', turnId: state.turnId, now };
+      } else if (roll < 0.73) {
         event = { type: 'SERVER_INTERRUPTED', connectionId: state.connectionId, now };
-      } else if (roll < 0.72) {
+      } else if (roll < 0.78) {
         event = { type: 'SERVER_SESSION_RESET', connectionId: state.connectionId, reason: rand() < 0.5 ? 'goaway' : 'upstream_failure', now };
-      } else if (roll < 0.77) {
-        event = { type: 'SERVER_ERROR', connectionId: state.connectionId, message: 'err', fatal: rand() < 0.35, now };
       } else if (roll < 0.82) {
-        event = { type: 'WS_CLOSE', connectionId: state.connectionId, now };
+        event = { type: 'SERVER_ERROR', connectionId: state.connectionId, message: 'err', fatal: rand() < 0.35, now };
       } else if (roll < 0.86) {
-        event = { type: 'RECONNECT_TIMER', now };
+        event = { type: 'WS_CLOSE', connectionId: state.connectionId, now };
       } else if (roll < 0.89) {
+        event = { type: 'RECONNECT_TIMER', now };
+      } else if (roll < 0.91) {
         event = { type: 'MANUAL_RECONNECT', now };
-      } else if (roll < 0.92) {
+      } else if (roll < 0.93) {
         event = { type: 'OFFLINE', now };
       } else if (roll < 0.95) {
         event = { type: 'ONLINE', now };
@@ -732,6 +748,10 @@ test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_o
           reconnectScheduled = true;
         } else if (eff.type === 'cancel_reconnect_timer' || eff.type === 'open_ws') {
           reconnectScheduled = false;
+        } else if (eff.type === 'schedule_speaking_watchdog') {
+          speakingWatchdogScheduled = true;
+        } else if (eff.type === 'cancel_speaking_watchdog') {
+          speakingWatchdogScheduled = false;
         } else if (eff.type === 'send_json') {
           if (eff.payload.type === 'start_of_speech') {
             openPttEpoch = state.sessionEpoch;
@@ -798,6 +818,127 @@ test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_o
           `seed=${seed} step=${stepIdx}: wake lock held outside handsfree live phase (phase=${state.phase}, handsfree=${state.handsfree}, hidden=${state.hidden})`
         );
       }
+
+      // Invariant 6: Never permanently stuck in AI_SPEAKING
+      if (state.phase === PHASE.AI_SPEAKING && state.turnCompletePending) {
+        assert.equal(
+          speakingWatchdogScheduled,
+          true,
+          `seed=${seed} step=${stepIdx}: AI_SPEAKING with turnCompletePending must have speaking watchdog scheduled`
+        );
+      }
+      if (state.phase === PHASE.AI_SPEAKING) {
+        const probe = transition(state, { type: 'SPEAKING_WATCHDOG', turnId: state.turnId, now: now + 5000 }, { rng: rand });
+        assert.notEqual(
+          probe.state.phase,
+          PHASE.AI_SPEAKING,
+          `seed=${seed} step=${stepIdx}: SPEAKING_WATCHDOG failed to exit AI_SPEAKING`
+        );
+      }
     }
   }
+});
+
+test('stuck-repro: late SERVER_TEXT_CHUNK after SERVER_TURN_COMPLETE stays in READY and appends to same AI bubble', () => {
+  const { state: readyState, connectionId } = connectToReady();
+
+  // SERVER_TEXT_CHUNK directly in READY must NOT enter AI_SPEAKING
+  const rEarlyText = step(readyState, { type: 'SERVER_TEXT_CHUNK', connectionId, text: '字幕' });
+  assert.equal(rEarlyText.state.phase, PHASE.READY);
+  assert.ok(hasEffect(rEarlyText.effects, 'append_ai_text', (e) => e.text === '字幕'));
+
+  // Exact stuck-repro sequence using SERVER_AUDIO_CHUNK
+  let r = step(readyState, { type: 'SERVER_AUDIO_CHUNK', connectionId, data: new ArrayBuffer(4) });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+
+  r = step(r.state, { type: 'SERVER_TEXT_CHUNK', connectionId, text: '收到！' });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+  assert.equal(hasEffect(r.effects, 'clear_ai_bubble'), false);
+  assert.equal(hasEffect(r.effects, 'reset_turn_bubbles'), false);
+
+  r = step(r.state, { type: 'PLAYBACK_DRAINED', turnId: r.state.turnId });
+  assert.equal(r.state.phase, PHASE.READY);
+  assert.equal(hasEffect(r.effects, 'clear_ai_bubble'), false);
+
+  // Late text chunk arrives after turn_complete + drained -> MUST stay READY and append to SAME bubble
+  const rLate = step(r.state, { type: 'SERVER_TEXT_CHUNK', connectionId, text: '測試正常' });
+  assert.equal(rLate.state.phase, PHASE.READY);
+  assert.ok(hasEffect(rLate.effects, 'append_ai_text', (e) => e.text === '測試正常'));
+  assert.equal(hasEffect(rLate.effects, 'clear_ai_bubble'), false);
+
+  // Starting a brand new AI audio turn clears the previous completed AI bubble
+  const rNextTurn = step(rLate.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(4) });
+  assert.equal(rNextTurn.state.phase, PHASE.AI_SPEAKING);
+  assert.ok(hasEffect(rNextTurn.effects, 'clear_ai_bubble'));
+});
+
+test('turn_complete while audio is playing stays in AI_SPEAKING until PLAYBACK_DRAINED returns to READY', () => {
+  const { state: readyState, connectionId } = connectToReady();
+  let r = step(readyState, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+  assert.equal(r.state.turnCompletePending, true);
+  assert.ok(hasEffect(r.effects, 'schedule_speaking_watchdog', (e) => e.graceMs === 1500 && e.turnId === r.state.turnId));
+
+  // Stale PLAYBACK_DRAINED from wrong turnId is ignored
+  const rStale = step(r.state, { type: 'PLAYBACK_DRAINED', turnId: r.state.turnId - 1 });
+  assert.equal(rStale.state.phase, PHASE.AI_SPEAKING);
+
+  // Matching PLAYBACK_DRAINED returns to READY and cancels watchdog
+  const rDrained = step(r.state, { type: 'PLAYBACK_DRAINED', turnId: r.state.turnId });
+  assert.equal(rDrained.state.phase, PHASE.READY);
+  assert.equal(rDrained.state.turnCompletePending, false);
+  assert.ok(hasEffect(rDrained.effects, 'cancel_speaking_watchdog'));
+});
+
+test('SPEAKING_WATCHDOG forces exit from AI_SPEAKING to READY if PLAYBACK_DRAINED never fires', () => {
+  const { state: readyState, connectionId } = connectToReady();
+  let r = step(readyState, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+
+  // Stale watchdog ignored
+  const rStale = step(r.state, { type: 'SPEAKING_WATCHDOG', turnId: r.state.turnId + 99 });
+  assert.equal(rStale.state.phase, PHASE.AI_SPEAKING);
+
+  // Matching watchdog exits AI_SPEAKING to READY
+  const rWatch = step(r.state, { type: 'SPEAKING_WATCHDOG', turnId: r.state.turnId });
+  assert.equal(rWatch.state.phase, PHASE.READY);
+  assert.equal(rWatch.state.turnCompletePending, false);
+  assert.ok(hasEffect(rWatch.effects, 'cancel_speaking_watchdog'));
+});
+
+test('handsfree: turn_complete waits for PLAYBACK_DRAINED or SPEAKING_WATCHDOG then returns to RECORDING, late text stays RECORDING', () => {
+  const { state: recState, connectionId } = connectToReady(createInitialState({ handsfree: true }));
+  let r = step(recState, { type: 'MIC_ACQUIRED', micToken: recState.micToken });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+
+  // Audio starts AI_SPEAKING (mic remains active for barge-in)
+  r = step(r.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+  assert.ok(hasEffect(r.effects, 'schedule_speaking_watchdog'));
+
+  // PLAYBACK_DRAINED returns to RECORDING
+  r = step(r.state, { type: 'PLAYBACK_DRAINED', turnId: r.state.turnId });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(canStreamAudio(r.state), true);
+
+  // Late text chunk in RECORDING stays in RECORDING
+  const rLate = step(r.state, { type: 'SERVER_TEXT_CHUNK', connectionId, text: '補充' });
+  assert.equal(rLate.state.phase, PHASE.RECORDING);
+  assert.ok(hasEffect(rLate.effects, 'append_ai_text', (e) => e.text === '補充'));
+
+  // Second turn exiting via SPEAKING_WATCHDOG also returns to RECORDING
+  let r2 = step(rLate.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  r2 = step(r2.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  r2 = step(r2.state, { type: 'SPEAKING_WATCHDOG', turnId: r2.state.turnId });
+  assert.equal(r2.state.phase, PHASE.RECORDING);
 });

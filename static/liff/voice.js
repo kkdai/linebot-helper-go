@@ -4,11 +4,11 @@ import {
   createInitialState,
   canStreamAudio,
   transition,
-} from './state.js?v=6';
+} from './state.js?v=7';
 import {
   reportBootError,
   runBoot,
-} from './boot.js?v=6';
+} from './boot.js?v=7';
 
 // ── State & runtime handles ───────────────────────────────────────────────
 let state = createInitialState({
@@ -23,6 +23,7 @@ let userLat = null;
 let userLng = null;
 let reconnectTimer = null;
 let stabilityTimer = null;
+let speakingWatchdogTimer = null;
 let errorToastTimer = null;
 
 let currentAiBubble = null;
@@ -78,7 +79,7 @@ class AudioStreamer {
     this.audioContext = ctx;
 
     await ctx.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js'
+      '/static/liff/audio-processors/capture.worklet.js?v=7'
     );
     if (this.stopped) {
       this.stop();
@@ -191,10 +192,13 @@ class MicController {
 
 // ── AudioPlayer (24kHz PCM playback via AudioWorklet) ─────────────────────
 class AudioPlayer {
-  constructor() {
+  constructor(onDrained) {
+    this.onDrained = onDrained;
     this.audioContext = null;
     this.workletNode = null;
     this.initPromise = null;
+    this.scheduledEndTimeMs = 0;
+    this.playing = false;
   }
 
   async init() {
@@ -204,9 +208,16 @@ class AudioPlayer {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx({ sampleRate: 24000 });
         await ctx.audioWorklet.addModule(
-          '/static/liff/audio-processors/playback.worklet.js'
+          '/static/liff/audio-processors/playback.worklet.js?v=7'
         );
         const node = new AudioWorkletNode(ctx, 'pcm-processor');
+        node.port.onmessage = (evt) => {
+          if (evt.data === 'drained') {
+            this.playing = false;
+            this.scheduledEndTimeMs = 0;
+            if (typeof this.onDrained === 'function') this.onDrained();
+          }
+        };
         node.connect(ctx.destination);
         this.audioContext = ctx;
         this.workletNode = node;
@@ -228,10 +239,33 @@ class AudioPlayer {
     for (let i = 0; i < int16.length; i++) {
       float32[i] = int16[i] / 32768;
     }
+    const now = performance.now();
+    const durationMs = (int16.length / 24000) * 1000;
+    this.scheduledEndTimeMs = Math.max(now, this.scheduledEndTimeMs) + durationMs;
+    this.playing = true;
     this.workletNode.port.postMessage(float32);
   }
 
+  getRemainingMs() {
+    if (!this.playing) return 0;
+    return Math.max(0, Math.round(this.scheduledEndTimeMs - performance.now()));
+  }
+
+  checkDrained() {
+    if (!this.workletNode || !this.playing) {
+      Promise.resolve().then(() => {
+        if (!this.playing && typeof this.onDrained === 'function') {
+          this.onDrained();
+        }
+      });
+      return;
+    }
+    this.workletNode.port.postMessage('check_drained');
+  }
+
   interrupt() {
+    this.playing = false;
+    this.scheduledEndTimeMs = 0;
     if (this.workletNode) {
       this.workletNode.port.postMessage('interrupt');
     }
@@ -282,7 +316,9 @@ class WakeLockController {
 }
 
 const micController = new MicController();
-const audioPlayer = new AudioPlayer();
+const audioPlayer = new AudioPlayer(() => {
+  dispatch({ type: 'PLAYBACK_DRAINED', turnId: state.turnId });
+});
 const wakeLockController = new WakeLockController();
 
 // ── State machine dispatcher & effect runner ──────────────────────────────
@@ -357,6 +393,19 @@ function runEffect(effect) {
     case 'cancel_stability_timer':
       clearStabilityTimer();
       break;
+    case 'schedule_speaking_watchdog': {
+      clearSpeakingWatchdogTimer();
+      const delayMs = audioPlayer.getRemainingMs() + (effect.graceMs || 1500);
+      speakingWatchdogTimer = setTimeout(() => {
+        speakingWatchdogTimer = null;
+        dispatch({ type: 'SPEAKING_WATCHDOG', turnId: effect.turnId });
+      }, delayMs);
+      audioPlayer.checkDrained();
+      break;
+    }
+    case 'cancel_speaking_watchdog':
+      clearSpeakingWatchdogTimer();
+      break;
     case 'start_user_bubble':
       currentUserBubble = addBubble('user', effect.text);
       break;
@@ -379,6 +428,9 @@ function runEffect(effect) {
       break;
     case 'clear_ai_bubble':
       currentAiBubble = null;
+      break;
+    case 'clear_user_bubble':
+      currentUserBubble = null;
       break;
     case 'reset_turn_bubbles':
       currentAiBubble = null;
@@ -409,6 +461,13 @@ function clearStabilityTimer() {
   if (stabilityTimer !== null) {
     clearTimeout(stabilityTimer);
     stabilityTimer = null;
+  }
+}
+
+function clearSpeakingWatchdogTimer() {
+  if (speakingWatchdogTimer !== null) {
+    clearTimeout(speakingWatchdogTimer);
+    speakingWatchdogTimer = null;
   }
 }
 
