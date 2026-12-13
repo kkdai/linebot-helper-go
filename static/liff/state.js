@@ -60,6 +60,24 @@ export function createInitialState(overrides = {}) {
 }
 
 /**
+ * Build getUserMedia constraints for microphone capture.
+ * Handsfree disables autoGainControl so ambient noise is not amplified during silence
+ * (which prevents Gemini VAD from detecting end-of-speech). PTT keeps AGC enabled.
+ * @param {boolean} handsfree
+ */
+export function micConstraints(handsfree) {
+  return {
+    audio: {
+      sampleRate: 16000,
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: !handsfree,
+    },
+    video: false,
+  };
+}
+
+/**
  * Whether captured mic PCM frames are legal to stream right now.
  * Never legal before `ready`, during `resetting`/`connecting`/`offline`/`failed`,
  * or before mic acquisition completes.
@@ -103,7 +121,7 @@ function ensureHandsfreeMic(state, effects) {
     };
   }
   const nextMicToken = state.micToken + 1;
-  effects.push({ type: 'acquire_mic', micToken: nextMicToken });
+  effects.push({ type: 'acquire_mic', micToken: nextMicToken, handsfree: true });
   return {
     micToken: nextMicToken,
     micPending: true,
@@ -318,7 +336,7 @@ export function transition(state, event, deps = {}) {
           { type: 'clear_ai_bubble' },
           { type: 'start_user_bubble', text: '🎤 說話中...' },
           { type: 'send_json', payload: { type: 'start_of_speech' } },
-          { type: 'acquire_mic', micToken: nextMicToken },
+          { type: 'acquire_mic', micToken: nextMicToken, handsfree: false },
         ],
       };
     }
@@ -655,7 +673,7 @@ export function transition(state, event, deps = {}) {
       if (state.handsfree && !state.hidden && isLiveSessionPhase(state.phase)) {
         // Handsfree stays listening: release & immediately re-acquire mic so UI and mic match.
         const nextMicToken = state.micToken + 1;
-        effects.push({ type: 'acquire_mic', micToken: nextMicToken });
+        effects.push({ type: 'acquire_mic', micToken: nextMicToken, handsfree: true });
         effects.push({ type: 'acquire_wake_lock' });
         return {
           state: {

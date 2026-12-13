@@ -3,12 +3,13 @@ import {
   MAX_RECONNECT_FAILURES,
   createInitialState,
   canStreamAudio,
+  micConstraints,
   transition,
-} from './state.js?v=7';
+} from './state.js?v=8';
 import {
   reportBootError,
   runBoot,
-} from './boot.js?v=7';
+} from './boot.js?v=8';
 
 // ── State & runtime handles ───────────────────────────────────────────────
 let state = createInitialState({
@@ -45,8 +46,9 @@ const vadBtn = document.getElementById('vad-btn');
 
 // ── AudioStreamer (16kHz PCM capture via AudioWorklet) ────────────────────
 class AudioStreamer {
-  constructor(onAudioChunk) {
+  constructor(onAudioChunk, handsfree = false) {
     this.onAudioChunk = onAudioChunk;
+    this.handsfree = Boolean(handsfree);
     this.audioContext = null;
     this.workletNode = null;
     this.mediaStream = null;
@@ -54,15 +56,9 @@ class AudioStreamer {
   }
 
   async start() {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        sampleRate: 16000,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
-      video: false,
-    });
+    const stream = await navigator.mediaDevices.getUserMedia(
+      micConstraints(this.handsfree)
+    );
     if (this.stopped) {
       stream.getTracks().forEach((t) => t.stop());
       return;
@@ -79,7 +75,7 @@ class AudioStreamer {
     this.audioContext = ctx;
 
     await ctx.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js?v=7'
+      '/static/liff/audio-processors/capture.worklet.js?v=8'
     );
     if (this.stopped) {
       this.stop();
@@ -123,8 +119,8 @@ class MicController {
     this.inFlight = new Map(); // micToken -> AudioStreamer
   }
 
-  async acquire(micToken) {
-    // Release any previous active mic before acquiring a new one.
+  async acquire(micToken, handsfree = false) {
+    // Release any previous active mic before acquiring a new one so new constraints apply.
     this.releaseActive();
 
     const streamer = new AudioStreamer((float32) => {
@@ -135,7 +131,7 @@ class MicController {
         int16[i] = Math.max(-32768, Math.min(32767, float32[i] * 32768));
       }
       ws.send(int16.buffer);
-    });
+    }, handsfree);
 
     this.inFlight.set(micToken, streamer);
     try {
@@ -208,7 +204,7 @@ class AudioPlayer {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx({ sampleRate: 24000 });
         await ctx.audioWorklet.addModule(
-          '/static/liff/audio-processors/playback.worklet.js?v=7'
+          '/static/liff/audio-processors/playback.worklet.js?v=8'
         );
         const node = new AudioWorkletNode(ctx, 'pcm-processor');
         node.port.onmessage = (evt) => {
@@ -354,7 +350,7 @@ function runEffect(effect) {
       sendJSON(effect.payload);
       break;
     case 'acquire_mic':
-      micController.acquire(effect.micToken);
+      micController.acquire(effect.micToken, Boolean(effect.handsfree));
       break;
     case 'release_mic':
       micController.release(effect.micToken);
