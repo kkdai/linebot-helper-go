@@ -25,6 +25,7 @@ func TestLoadFromEnv_SuccessAndDefaults(t *testing.T) {
 	t.Setenv("ChannelAccessTokenHF", "hftok")
 	t.Setenv("GOOGLE_CLOUD_LOCATION", "")
 	t.Setenv("PORT", "")
+	t.Setenv("ORCHESTRATOR_MODEL", "")
 
 	cfg, err := LoadFromEnv()
 	if err != nil {
@@ -38,6 +39,9 @@ func TestLoadFromEnv_SuccessAndDefaults(t *testing.T) {
 	}
 	if cfg.ChatModel != "gemini-3.1-flash-lite" {
 		t.Errorf("expected ChatModel=gemini-3.1-flash-lite, got %s", cfg.ChatModel)
+	}
+	if cfg.OrchestratorModel != "gemini-4-hydrogen" {
+		t.Errorf("expected OrchestratorModel=gemini-4-hydrogen, got %s", cfg.OrchestratorModel)
 	}
 	if cfg.SessionTimeoutMinutes != 30 {
 		t.Errorf("expected SessionTimeoutMinutes=30, got %d", cfg.SessionTimeoutMinutes)

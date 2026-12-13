@@ -16,7 +16,7 @@ import (
 
 const (
 	DefaultGitHubTrendingURL = "https://github.com/trending"
-	DefaultTrendsModel       = "gemini-3.8-flash"
+	DefaultTrendsModel       = "gemini-4-hydrogen"
 )
 
 // TrendStatus represents the week-over-week status of a trending repository.
