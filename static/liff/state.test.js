@@ -982,3 +982,49 @@ test('TOGGLE_HANDSFREE releases previous mic and acquires fresh mic with updated
   r = step(r.state, { type: 'SERVER_READY', connectionId: newConnId, now: 2100 });
   assert.ok(hasEffect(r.effects, 'acquire_mic', (e) => e.handsfree === true));
 });
+
+test('auth_failed fatal error triggers auth_relogin on first attempt and enters FAILED on second within 60s', () => {
+  const { state: readyState, connectionId } = connectToReady(createInitialState(), 1000);
+
+  // First auth_failed (no prior relogin) -> triggers auth_relogin, does NOT stay in FAILED
+  const r1 = step(readyState, {
+    type: 'SERVER_ERROR',
+    connectionId,
+    fatal: true,
+    code: 'auth_failed',
+    message: '身份驗證失敗',
+    lastReloginAtMs: null,
+    now: 100_000,
+  });
+  assert.notEqual(r1.state.phase, PHASE.FAILED);
+  assert.ok(hasEffect(r1.effects, 'auth_relogin'));
+  assert.ok(hasEffect(r1.effects, 'close_ws', (e) => e.connectionId === connectionId));
+  assert.equal(hasEffect(r1.effects, 'schedule_reconnect'), false);
+
+  // Second auth_failed within 60s -> enters FAILED with expired message, no auth_relogin
+  const { state: readyState2, connectionId: connId2 } = connectToReady(createInitialState(), 110_000);
+  const r2 = step(readyState2, {
+    type: 'SERVER_ERROR',
+    connectionId: connId2,
+    fatal: true,
+    code: 'auth_failed',
+    message: '身份驗證失敗',
+    lastReloginAtMs: 100_000,
+    now: 120_000,
+  });
+  assert.equal(r2.state.phase, PHASE.FAILED);
+  assert.equal(hasEffect(r2.effects, 'auth_relogin'), false);
+  assert.ok(hasEffect(r2.effects, 'show_error', (e) => e.message === '登入已過期，請關閉後重新開啟'));
+});
+
+test('AUTH_EXPIRED enters FAILED and displays expired message', () => {
+  const { state: readyState, connectionId } = connectToReady();
+  const r = step(readyState, {
+    type: 'AUTH_EXPIRED',
+    message: '登入已過期，請關閉後重新開啟',
+  });
+  assert.equal(r.state.phase, PHASE.FAILED);
+  assert.ok(hasEffect(r.effects, 'close_ws', (e) => e.connectionId === connectionId));
+  assert.ok(hasEffect(r.effects, 'show_error', (e) => e.message === '登入已過期，請關閉後重新開啟'));
+  assert.equal(hasEffect(r.effects, 'schedule_reconnect'), false);
+});

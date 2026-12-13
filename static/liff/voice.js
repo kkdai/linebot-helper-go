@@ -5,11 +5,14 @@ import {
   canStreamAudio,
   micConstraints,
   transition,
-} from './state.js?v=8';
+} from './state.js?v=9';
 import {
   reportBootError,
   runBoot,
-} from './boot.js?v=8';
+  tokenNeedsRefresh,
+  readLastReloginAtMs,
+  executeAuthRecovery,
+} from './boot.js?v=9';
 
 // ── State & runtime handles ───────────────────────────────────────────────
 let state = createInitialState({
@@ -75,7 +78,7 @@ class AudioStreamer {
     this.audioContext = ctx;
 
     await ctx.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js?v=8'
+      '/static/liff/audio-processors/capture.worklet.js?v=9'
     );
     if (this.stopped) {
       this.stop();
@@ -204,7 +207,7 @@ class AudioPlayer {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx({ sampleRate: 24000 });
         await ctx.audioWorklet.addModule(
-          '/static/liff/audio-processors/playback.worklet.js?v=8'
+          '/static/liff/audio-processors/playback.worklet.js?v=9'
         );
         const node = new AudioWorkletNode(ctx, 'pcm-processor');
         node.port.onmessage = (evt) => {
@@ -336,6 +339,11 @@ function runEffect(effect) {
       closeWebSocket(effect.connectionId);
       break;
     case 'send_init':
+      if (tokenNeedsRefresh(getDecodedLiffIDToken())) {
+        closeWebSocket();
+        triggerAuthRecovery();
+        break;
+      }
       sendJSON({
         type: 'init',
         user_id: userId || '',
@@ -345,6 +353,9 @@ function runEffect(effect) {
         handsfree: Boolean(effect.handsfree),
         vad_sensitivity: effect.vadSensitivity,
       });
+      break;
+    case 'auth_relogin':
+      triggerAuthRecovery();
       break;
     case 'send_json':
       sendJSON(effect.payload);
@@ -470,6 +481,10 @@ function clearSpeakingWatchdogTimer() {
 // ── WebSocket management ──────────────────────────────────────────────────
 function openWebSocket(connectionId) {
   closeWebSocket();
+  if (tokenNeedsRefresh(getDecodedLiffIDToken())) {
+    triggerAuthRecovery();
+    return;
+  }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const wsUrl = `${proto}://${location.host}/ws/voice/${encodeURIComponent(userId || 'anon')}`;
   const socket = new WebSocket(wsUrl);
@@ -515,8 +530,10 @@ function openWebSocket(connectionId) {
         dispatch({
           type: 'SERVER_ERROR',
           connectionId,
+          code: msg.code || '',
           message: msg.message || '語音服務發生錯誤',
           fatal: Boolean(msg.fatal),
+          lastReloginAtMs: readLastReloginAtMs(),
         });
         break;
       default:
@@ -559,6 +576,25 @@ function getLiffIDToken() {
   } catch {
     return '';
   }
+}
+
+function getDecodedLiffIDToken() {
+  try {
+    return typeof liff !== 'undefined' && typeof liff.getDecodedIDToken === 'function'
+      ? liff.getDecodedIDToken()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function triggerAuthRecovery() {
+  executeAuthRecovery({
+    liff: typeof liff !== 'undefined' ? liff : null,
+    onFail: (message) => {
+      dispatch({ type: 'AUTH_EXPIRED', message });
+    },
+  });
 }
 
 // ── Client error reporting (clipped, newlines stripped) ───────────────────

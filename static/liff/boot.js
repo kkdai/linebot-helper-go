@@ -13,6 +13,10 @@ export const LIFF_TIMEOUT_MS = 15000;
 export const GEO_TIMEOUT_MS = 5000;
 export const GEO_GUARD_TIMEOUT_MS = 5500;
 export const BOOT_ERROR_ENDPOINT = '/liff/client-error';
+export const TOKEN_REFRESH_MARGIN_MS = 60000;
+export const RELOGIN_COOLDOWN_MS = 60000;
+export const RELOGIN_STORAGE_KEY = 'liff_relogin_at';
+export const AUTH_EXPIRED_MESSAGE = '登入已過期，請關閉後重新開啟';
 
 export const GEO_OPTIONS = Object.freeze({
   timeout: GEO_TIMEOUT_MS,
@@ -95,6 +99,118 @@ export function reportBootError(stage, err, deps = {}) {
       // Ignore reporting errors.
     }
   }
+}
+
+/**
+ * Return true if the decoded LIFF ID token is missing, invalid, expired,
+ * or expiring within TOKEN_REFRESH_MARGIN_MS (60 seconds).
+ */
+export function tokenNeedsRefresh(decoded, nowMs = Date.now()) {
+  if (!decoded || typeof decoded.exp !== 'number' || !Number.isFinite(decoded.exp)) {
+    return true;
+  }
+  return decoded.exp * 1000 <= nowMs + TOKEN_REFRESH_MARGIN_MS;
+}
+
+/**
+ * Decide whether to attempt an automatic LIFF logout+login or fail with a user-facing message.
+ * Allows at most one relogin per RELOGIN_COOLDOWN_MS (60 seconds) to prevent redirect loops.
+ */
+export function decideAuthRecovery(lastReloginAtMs, nowMs = Date.now()) {
+  if (
+    typeof lastReloginAtMs === 'number' &&
+    Number.isFinite(lastReloginAtMs) &&
+    nowMs - lastReloginAtMs < RELOGIN_COOLDOWN_MS
+  ) {
+    return { action: 'fail', message: AUTH_EXPIRED_MESSAGE };
+  }
+  return { action: 'relogin' };
+}
+
+/**
+ * Safely read the last relogin timestamp (ms) from sessionStorage.
+ */
+export function readLastReloginAtMs(storage) {
+  try {
+    const store = storage || (typeof sessionStorage !== 'undefined' ? sessionStorage : null);
+    if (!store || typeof store.getItem !== 'function') return null;
+    const raw = store.getItem(RELOGIN_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Execute the auth recovery flow: if allowed by cooldown, record timestamp in sessionStorage,
+ * call liff.logout(), and either:
+ * - reload the page when inside LINE's LIFF browser (isInClient=true, where liff.login() is unsupported
+ *   and liff.init() automatically fetches a fresh ID token), or
+ * - call liff.login({ redirectUri }) in external browsers (isInClient=false).
+ * Otherwise invoke onFail(message).
+ * @returns {'relogin' | 'fail'}
+ */
+export function executeAuthRecovery({
+  liff,
+  storage = typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+  href = typeof location !== 'undefined' ? location.href : '',
+  isInClient = null,
+  reload = typeof location !== 'undefined' && typeof location.reload === 'function'
+    ? () => location.reload()
+    : null,
+  nowMs = Date.now(),
+  onFail = () => {},
+} = {}) {
+  const lastReloginAtMs = readLastReloginAtMs(storage);
+  const decision = decideAuthRecovery(lastReloginAtMs, nowMs);
+  if (decision.action !== 'relogin') {
+    onFail(decision.message);
+    return 'fail';
+  }
+
+  try {
+    if (storage && typeof storage.setItem === 'function') {
+      storage.setItem(RELOGIN_STORAGE_KEY, String(nowMs));
+    }
+  } catch {
+    // Ignore storage quota/privacy mode errors; still attempt recovery once.
+  }
+
+  try {
+    if (liff && typeof liff.logout === 'function') {
+      liff.logout();
+    }
+  } catch {
+    // Ignore logout errors and proceed to reload/login.
+  }
+
+  let inClient = false;
+  if (typeof isInClient === 'boolean') {
+    inClient = isInClient;
+  } else if (typeof isInClient === 'function') {
+    try { inClient = Boolean(isInClient()); } catch { inClient = false; }
+  } else if (liff && typeof liff.isInClient === 'function') {
+    try { inClient = Boolean(liff.isInClient()); } catch { inClient = false; }
+  }
+
+  if (inClient) {
+    if (typeof reload === 'function') {
+      reload();
+      return 'relogin';
+    }
+    onFail(AUTH_EXPIRED_MESSAGE);
+    return 'fail';
+  }
+
+  if (liff && typeof liff.login === 'function') {
+    liff.login({ redirectUri: href });
+    return 'relogin';
+  }
+
+  onFail(AUTH_EXPIRED_MESSAGE);
+  return 'fail';
 }
 
 /**

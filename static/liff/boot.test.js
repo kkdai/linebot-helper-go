@@ -6,9 +6,15 @@ import {
   GEO_OPTIONS,
   GEO_GUARD_TIMEOUT_MS,
   LIFF_TIMEOUT_MS,
+  TOKEN_REFRESH_MARGIN_MS,
+  RELOGIN_COOLDOWN_MS,
+  AUTH_EXPIRED_MESSAGE,
   buildBootErrorPayload,
   reportBootError,
   getLocationWithTimeout,
+  tokenNeedsRefresh,
+  decideAuthRecovery,
+  executeAuthRecovery,
   runBoot,
 } from './boot.js';
 
@@ -330,4 +336,115 @@ test('reportBootError uses sendBeacon when available and falls back to fetch kee
   assert.equal(parsedFetch.stage, 'window.error');
   assert.equal(parsedFetch.name, 'TypeError');
   assert.equal(parsedFetch.message, 'bad');
+});
+
+test('tokenNeedsRefresh detects expired, expiring within 60s, valid, and null decoded token', () => {
+  const nowMs = 1_700_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // Already expired
+  assert.equal(tokenNeedsRefresh({ exp: nowSec - 10 }, nowMs), true);
+  // Expiring within 60s (30s left and exact 60s boundary)
+  assert.equal(tokenNeedsRefresh({ exp: nowSec + 30 }, nowMs), true);
+  assert.equal(tokenNeedsRefresh({ exp: nowSec + Math.floor(TOKEN_REFRESH_MARGIN_MS / 1000) }, nowMs), true);
+  // Still valid (> 60s left)
+  assert.equal(tokenNeedsRefresh({ exp: nowSec + 61 }, nowMs), false);
+  assert.equal(tokenNeedsRefresh({ exp: nowSec + 600 }, nowMs), false);
+  // getDecodedIDToken() returns null or missing exp
+  assert.equal(tokenNeedsRefresh(null, nowMs), true);
+  assert.equal(tokenNeedsRefresh(undefined, nowMs), true);
+  assert.equal(tokenNeedsRefresh({}, nowMs), true);
+});
+
+test('decideAuthRecovery allows relogin once per 60s and fails on second attempt within 60s', () => {
+  const nowMs = 1_700_000_000_000;
+
+  assert.deepEqual(decideAuthRecovery(null, nowMs), { action: 'relogin' });
+  assert.deepEqual(decideAuthRecovery(nowMs - RELOGIN_COOLDOWN_MS - 1, nowMs), { action: 'relogin' });
+  assert.deepEqual(decideAuthRecovery(nowMs - RELOGIN_COOLDOWN_MS, nowMs), { action: 'relogin' });
+
+  const blocked = decideAuthRecovery(nowMs - 30_000, nowMs);
+  assert.deepEqual(blocked, { action: 'fail', message: AUTH_EXPIRED_MESSAGE });
+});
+
+test('executeAuthRecovery in LIFF client (isInClient=true) calls logout + reload without login, fails on second within 60s', () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const calls = [];
+  const liff = {
+    isInClient: () => true,
+    logout: () => calls.push('logout'),
+    login: (opts) => calls.push({ login: opts }),
+  };
+  const failedMessages = [];
+
+  const t1 = 1_700_000_000_000;
+  const r1 = executeAuthRecovery({
+    liff,
+    storage,
+    href: 'https://example.com/liff/',
+    reload: () => calls.push('reload'),
+    nowMs: t1,
+    onFail: (m) => failedMessages.push(m),
+  });
+  assert.equal(r1, 'relogin');
+  assert.deepEqual(calls, ['logout', 'reload']);
+  assert.equal(failedMessages.length, 0);
+
+  // Second attempt 20s later -> blocked, calls onFail, does not logout/reload/login
+  const r2 = executeAuthRecovery({
+    liff,
+    storage,
+    href: 'https://example.com/liff/',
+    reload: () => calls.push('reload'),
+    nowMs: t1 + 20_000,
+    onFail: (m) => failedMessages.push(m),
+  });
+  assert.equal(r2, 'fail');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(failedMessages, [AUTH_EXPIRED_MESSAGE]);
+});
+
+test('executeAuthRecovery in external browser (isInClient=false) calls logout + login without reload, fails on second within 60s', () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const calls = [];
+  const liff = {
+    isInClient: () => false,
+    logout: () => calls.push('logout'),
+    login: (opts) => calls.push({ login: opts }),
+  };
+  const failedMessages = [];
+
+  const t1 = 1_700_000_000_000;
+  const r1 = executeAuthRecovery({
+    liff,
+    storage,
+    href: 'https://example.com/liff/',
+    reload: () => calls.push('reload'),
+    nowMs: t1,
+    onFail: (m) => failedMessages.push(m),
+  });
+  assert.equal(r1, 'relogin');
+  assert.deepEqual(calls, ['logout', { login: { redirectUri: 'https://example.com/liff/' } }]);
+  assert.equal(failedMessages.length, 0);
+
+  // Second attempt 20s later -> blocked, calls onFail, does not call logout/login again
+  const r2 = executeAuthRecovery({
+    liff,
+    storage,
+    href: 'https://example.com/liff/',
+    reload: () => calls.push('reload'),
+    nowMs: t1 + 20_000,
+    onFail: (m) => failedMessages.push(m),
+  });
+  assert.equal(r2, 'fail');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(failedMessages, [AUTH_EXPIRED_MESSAGE]);
 });

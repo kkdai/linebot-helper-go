@@ -17,6 +17,8 @@ export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 15000;
 export const STABILITY_RESET_MS = 30000;
 export const SPEAKING_WATCHDOG_GRACE_MS = 1500;
+export const RELOGIN_COOLDOWN_MS = 60000;
+export const AUTH_EXPIRED_MESSAGE = '登入已過期，請關閉後重新開啟';
 
 /**
  * Exponential backoff: 1s, 2s, 4s, 8s, cap 15s, with +-20% jitter.
@@ -626,35 +628,60 @@ export function transition(state, event, deps = {}) {
       if (!isConnectedOrConnecting(state.phase)) return { state, effects: [] };
 
       if (event.fatal) {
+        const oldConnId = state.connectionId;
+        const baseCleanState = {
+          ...state,
+          connectionId: oldConnId + 1,
+          sessionEpoch: state.sessionEpoch + 1,
+          turnId: state.turnId + 1,
+          audioPlaying: false,
+          turnCompletePending: false,
+          aiTurnCompleted: false,
+          pttHeld: false,
+          pttActivityEpoch: null,
+          micToken: state.micToken + 1,
+          micPending: false,
+          micActive: false,
+          connectedAt: null,
+        };
+        const baseCleanEffects = [
+          { type: 'cancel_reconnect_timer' },
+          { type: 'cancel_stability_timer' },
+          { type: 'cancel_speaking_watchdog' },
+          { type: 'release_mic' },
+          { type: 'interrupt_playback' },
+          { type: 'reset_turn_bubbles' },
+          { type: 'release_wake_lock' },
+          { type: 'close_ws', connectionId: oldConnId },
+        ];
+
+        if (event.code === 'auth_failed') {
+          const lastReloginAtMs = event.lastReloginAtMs;
+          const cooldownActive =
+            typeof lastReloginAtMs === 'number' &&
+            Number.isFinite(lastReloginAtMs) &&
+            now - lastReloginAtMs < RELOGIN_COOLDOWN_MS;
+          if (!cooldownActive) {
+            return {
+              state: { ...baseCleanState, phase: PHASE.IDLE },
+              effects: [...baseCleanEffects, { type: 'auth_relogin' }],
+            };
+          }
+          return {
+            state: { ...baseCleanState, phase: PHASE.FAILED },
+            effects: [
+              ...baseCleanEffects,
+              { type: 'show_error', message: AUTH_EXPIRED_MESSAGE },
+            ],
+          };
+        }
+
         // Fatal error: stop auto-reconnecting and enter FAILED directly so the user
         // must click the reconnect button to start a new session.
-        const oldConnId = state.connectionId;
         return {
-          state: {
-            ...state,
-            phase: PHASE.FAILED,
-            connectionId: oldConnId + 1,
-            sessionEpoch: state.sessionEpoch + 1,
-            turnId: state.turnId + 1,
-            audioPlaying: false,
-            turnCompletePending: false,
-            aiTurnCompleted: false,
-            pttHeld: false,
-            pttActivityEpoch: null,
-            micToken: state.micToken + 1,
-            micPending: false,
-            micActive: false,
-            connectedAt: null,
-          },
+          state: { ...baseCleanState, phase: PHASE.FAILED },
           effects: [
-            { type: 'cancel_reconnect_timer' },
-            { type: 'cancel_stability_timer' },
-            { type: 'cancel_speaking_watchdog' },
-            { type: 'release_mic' },
-            { type: 'interrupt_playback' },
-            { type: 'reset_turn_bubbles' },
-            { type: 'release_wake_lock' },
-            { type: 'close_ws', connectionId: oldConnId },
+            ...baseCleanEffects,
             { type: 'show_error', message: event.message || '語音服務發生錯誤' },
           ],
         };
@@ -712,6 +739,39 @@ export function transition(state, event, deps = {}) {
           connectedAt: null,
         },
         effects,
+      };
+    }
+
+    case 'AUTH_EXPIRED': {
+      const oldConnId = state.connectionId;
+      return {
+        state: {
+          ...state,
+          phase: PHASE.FAILED,
+          connectionId: oldConnId + 1,
+          sessionEpoch: state.sessionEpoch + 1,
+          turnId: state.turnId + 1,
+          audioPlaying: false,
+          turnCompletePending: false,
+          aiTurnCompleted: false,
+          pttHeld: false,
+          pttActivityEpoch: null,
+          micToken: state.micToken + 1,
+          micPending: false,
+          micActive: false,
+          connectedAt: null,
+        },
+        effects: [
+          { type: 'cancel_reconnect_timer' },
+          { type: 'cancel_stability_timer' },
+          { type: 'cancel_speaking_watchdog' },
+          { type: 'release_mic' },
+          { type: 'interrupt_playback' },
+          { type: 'reset_turn_bubbles' },
+          { type: 'release_wake_lock' },
+          { type: 'close_ws', connectionId: oldConnId },
+          { type: 'show_error', message: event.message || AUTH_EXPIRED_MESSAGE },
+        ],
       };
     }
 
