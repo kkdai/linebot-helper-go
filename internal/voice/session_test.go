@@ -1376,3 +1376,184 @@ func TestSession_InterruptAfterTurnCompleteDoesNotSwallowNextTurn(t *testing.T) 
 		t.Fatalf("unexpected turn 2 recorded: %+v", turns[1])
 	}
 }
+
+func makePCM16Chunk(samples ...int16) []byte {
+	buf := make([]byte, len(samples)*2)
+	for i, s := range samples {
+		u := uint16(s)
+		buf[2*i] = byte(u)
+		buf[2*i+1] = byte(u >> 8)
+	}
+	return buf
+}
+
+func TestSession_DiagnosticLogStatsAndSanitizedCloseReason(t *testing.T) {
+	const fakeAPIKey = "AIzaSyDIAG_SECRET_KEY_999999"
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	oldLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&syncBuffer{mu: &logMu, b: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+	gotAudioChunks := make(chan struct{}, 2)
+	fg := newFakeGeminiServer(t, func(connNum int, conn *websocket.Conn, setupMsg map[string]any) {
+		_ = conn.WriteJSON(map[string]any{"setupComplete": map[string]any{}})
+		if connNum == 1 {
+			// Wait for 2 audio chunks from browser (one silent, one peak 1000)
+			for i := 0; i < 2; i++ {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+				gotAudioChunks <- struct{}{}
+			}
+			// Send model responses: inputTranscription, modelTurn audio, outputTranscription, generationComplete, turnComplete
+			_ = conn.WriteJSON(map[string]any{
+				"serverContent": map[string]any{
+					"inputTranscription":  map[string]any{"text": "測試輸入"},
+					"outputTranscription": map[string]any{"text": "測試輸出"},
+					"modelTurn": map[string]any{
+						"parts": []map[string]any{
+							{"inlineData": map[string]any{"data": base64.StdEncoding.EncodeToString([]byte{0x01, 0x02})}},
+						},
+					},
+					"generationComplete": true,
+					"turnComplete":       true,
+				},
+			})
+			time.Sleep(20 * time.Millisecond)
+			// Close with 1008 reason containing fake API key and newline
+			_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(1008, "policy fail key="+fakeAPIKey+"\nline2"))
+			return
+		}
+		// Conn 2 stays up until client disconnects
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+
+	browserClient, browserServer := newBrowserPair(t)
+	sess := NewSession(browserServer, SessionConfig{
+		SessionID:       "s-diag",
+		UserID:          "U-diag-secret-user",
+		LiveURL:         fg.wsURL,
+		APIKey:          fakeAPIKey,
+		Handsfree:       true,
+		VADSensitivity:  "",
+		RecoveryBackoff: 15 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = sess.Run(ctx)
+		close(done)
+	}()
+
+	// Wait for initial ready
+	msg, err := readJSON(t, browserClient, 2*time.Second)
+	if err != nil || msg["type"] != "ready" {
+		t.Fatalf("expected ready 1, got %+v err=%v", msg, err)
+	}
+
+	// Send 1 silent PCM16 chunk (all 0s, 4 bytes) and 1 non-silent chunk (peak 1000, 4 bytes)
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, makePCM16Chunk(0, 0))
+	_ = browserClient.WriteMessage(websocket.BinaryMessage, makePCM16Chunk(200, -1000))
+
+	// Wait until session recovers and sends 2nd ready
+	sawReset := false
+	sawReady2 := false
+	for i := 0; i < 15 && !sawReady2; i++ {
+		_ = browserClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+		mt, data, err := browserClient.ReadMessage()
+		if err != nil {
+			t.Fatalf("read err waiting for ready 2: %v", err)
+		}
+		if mt == websocket.BinaryMessage {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal(data, &m) == nil {
+			if m["type"] == "session_reset" {
+				sawReset = true
+			}
+			if m["type"] == "ready" && sawReset {
+				sawReady2 = true
+			}
+		}
+	}
+	if !sawReady2 {
+		t.Fatal("did not receive 2nd ready after 1008 recovery")
+	}
+
+	_ = browserClient.Close()
+	cancel()
+	<-done
+
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+
+	if strings.Contains(logs, fakeAPIKey) {
+		t.Fatalf("logs leaked fake API key!\nlogs:\n%s", logs)
+	}
+	if strings.Contains(logs, "U-diag-secret-user") {
+		t.Fatalf("logs leaked raw user ID!\nlogs:\n%s", logs)
+	}
+
+	// Find first "Voice Live session ended" line (close_code=1008)
+	var endedLine, reconnectedLine string
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, "Voice Live session ended") && strings.Contains(line, "close_code=1008") {
+			endedLine = line
+		}
+		if strings.Contains(line, "Voice Live reconnected") {
+			reconnectedLine = line
+		}
+	}
+	if endedLine == "" {
+		t.Fatalf("missing 'Voice Live session ended' with close_code=1008 in logs:\n%s", logs)
+	}
+	for _, want := range []string{
+		"handsfree=true",
+		"vad_sensitivity=default",
+		"audio_peak=1000",
+		"audio_nonsilent_chunks=1",
+		"audio_bytes_sent=8",
+		"input_transcripts=1",
+		"model_audio_chunks=1",
+		"model_text_chunks=1",
+		"turn_completes=1",
+		"generation_completes=1",
+		"interrupteds=0",
+		"tool_calls=0",
+		"close_reason=\"policy fail key=REDACTED line2\"",
+	} {
+		if !strings.Contains(endedLine, want) {
+			t.Errorf("endedLine missing %q:\n%s", want, endedLine)
+		}
+	}
+
+	if reconnectedLine == "" {
+		t.Fatalf("missing 'Voice Live reconnected' log line in logs:\n%s", logs)
+	}
+	if !strings.Contains(reconnectedLine, "attempt=2") || !strings.Contains(reconnectedLine, "reason=error") {
+		t.Errorf("unexpected reconnectedLine: %s", reconnectedLine)
+	}
+	if strings.Contains(reconnectedLine, "user=") {
+		t.Errorf("reconnectedLine must not contain user id: %s", reconnectedLine)
+	}
+}
+
+type syncBuffer struct {
+	mu *sync.Mutex
+	b  *bytes.Buffer
+}
+
+func (w *syncBuffer) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.b.Write(p)
+}

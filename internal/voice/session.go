@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -160,13 +161,52 @@ func (c *SessionConfig) withDefaults() SessionConfig {
 }
 
 type attemptStats struct {
-	audioChunksSent int
-	activityStarts  int
-	activityEnds    int
-	textsSent       int
-	tooShortDrops   int
-	lastClientEvent string
-	lastClientAt    time.Time
+	audioChunksSent      int
+	audioBytesSent       int64
+	audioPeak            int
+	audioNonsilentChunks int
+	activityStarts       int
+	activityEnds         int
+	textsSent            int
+	tooShortDrops        int
+	lastClientEvent      string
+	lastClientAt         time.Time
+
+	inputTranscripts    int
+	modelAudioChunks    int
+	modelTextChunks     int
+	turnCompletes       int
+	interrupteds        int
+	toolCalls           int
+	generationCompletes int
+}
+
+const pcm16NonsilentThreshold = 500
+
+func pcm16Peak(data []byte) int {
+	peak := 0
+	for i := 0; i+1 < len(data); i += 2 {
+		v := int(int16(binary.LittleEndian.Uint16(data[i : i+2])))
+		if v < 0 {
+			v = -v
+		}
+		if v > peak {
+			peak = v
+		}
+	}
+	return peak
+}
+
+func (st *attemptStats) recordAudioSent(data []byte) {
+	st.audioChunksSent++
+	st.audioBytesSent += int64(len(data))
+	p := pcm16Peak(data)
+	if p > st.audioPeak {
+		st.audioPeak = p
+	}
+	if p > pcm16NonsilentThreshold {
+		st.audioNonsilentChunks++
+	}
 }
 
 type liveConn struct {
@@ -369,7 +409,7 @@ func (s *Session) browserReaderLoop(ctx context.Context, browserWriter *wsWriter
 				s.mu.Lock()
 				lc := s.activeLive
 				if lc != nil {
-					lc.stats.audioChunksSent++
+					lc.stats.recordAudioSent(data)
 					lc.stats.lastClientEvent = "audio"
 					lc.stats.lastClientAt = now
 				}
@@ -394,7 +434,7 @@ func (s *Session) browserReaderLoop(ctx context.Context, browserWriter *wsWriter
 				lc.stats.lastClientEvent = "audio"
 				lc.stats.lastClientAt = now
 				if s.activityStarted {
-					lc.stats.audioChunksSent++
+					lc.stats.recordAudioSent(data)
 					streamDirect = true
 				} else {
 					if s.pttAudioBufBytes+len(data) <= s.cfg.MaxPTTBufferBytes || s.pttAudioBufBytes == 0 {
@@ -411,7 +451,9 @@ func (s *Session) browserReaderLoop(ctx context.Context, browserWriter *wsWriter
 						s.pttAudioBuf = nil
 						s.pttAudioBufBytes = 0
 						lc.stats.activityStarts++
-						lc.stats.audioChunksSent += len(bufferedChunk)
+						for _, chunk := range bufferedChunk {
+							lc.stats.recordAudioSent(chunk)
+						}
 					}
 				}
 			}
@@ -574,21 +616,29 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 
 	consecutiveQuickFailures := 0
 	retriedWithoutHandle := false
+	attempt := 0
+	reconnectReason := ""
+	vadSens := s.cfg.VADSensitivity
+	if vadSens == "" {
+		vadSens = "default"
+	}
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
+		attempt++
 		attemptStart := time.Now()
 		usedHandle := resumeHandle
-		res := s.runLiveAttempt(ctx, browserWriter, usedHandle)
+		res := s.runLiveAttempt(ctx, browserWriter, usedHandle, attempt, reconnectReason)
 		lifetime := time.Since(attemptStart)
 		if !res.readyAt.IsZero() {
 			lifetime = time.Since(res.readyAt)
 		}
 
 		closeCode := extractCloseCode(res.err)
+		closeReason := extractCloseReason(res.err, s.cfg.APIKey)
 		msSinceLast := int64(-1)
 		if !res.stats.lastClientAt.IsZero() {
 			msSinceLast = time.Since(res.stats.lastClientAt).Milliseconds()
@@ -596,15 +646,28 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 		slog.Info("Voice Live session ended",
 			"session_id", redactedSession,
 			"user", redactedUser,
+			"handsfree", s.cfg.Handsfree,
+			"vad_sensitivity", vadSens,
 			"setup_complete", res.setupComplete,
 			"goaway", res.goAway,
 			"close_code", closeCode,
+			"close_reason", closeReason,
 			"lifetime", lifetime.Round(time.Millisecond).String(),
 			"audio_chunks_sent", res.stats.audioChunksSent,
+			"audio_bytes_sent", res.stats.audioBytesSent,
+			"audio_peak", res.stats.audioPeak,
+			"audio_nonsilent_chunks", res.stats.audioNonsilentChunks,
 			"activity_starts", res.stats.activityStarts,
 			"activity_ends", res.stats.activityEnds,
 			"texts_sent", res.stats.textsSent,
 			"too_short_drops", res.stats.tooShortDrops,
+			"input_transcripts", res.stats.inputTranscripts,
+			"model_audio_chunks", res.stats.modelAudioChunks,
+			"model_text_chunks", res.stats.modelTextChunks,
+			"turn_completes", res.stats.turnCompletes,
+			"interrupteds", res.stats.interrupteds,
+			"tool_calls", res.stats.toolCalls,
+			"generation_completes", res.stats.generationCompletes,
 			"last_client_event", res.stats.lastClientEvent,
 			"ms_since_last_client_event", msSinceLast,
 		)
@@ -664,6 +727,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 				case <-timer.C:
 				}
 			}
+			reconnectReason = "goaway"
 			continue
 		}
 
@@ -676,6 +740,7 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 		// Connect-with-handle failure retries once without a handle.
 		if !res.setupComplete && usedHandle != "" && !retriedWithoutHandle {
 			retriedWithoutHandle = true
+			reconnectReason = "error"
 			slog.Warn("Voice Live connect-with-handle failed; retrying once without handle",
 				"session_id", redactedSession,
 				"user", redactedUser,
@@ -721,10 +786,11 @@ func (s *Session) liveLoop(ctx context.Context, browserWriter *wsWriter) {
 			return
 		case <-timer.C:
 		}
+		reconnectReason = "error"
 	}
 }
 
-func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, resumeHandle string) (res liveAttemptResult) {
+func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, resumeHandle string, attempt int, reconnectReason string) (res liveAttemptResult) {
 	liveCtx, liveCancel := context.WithCancel(ctx)
 	defer liveCancel()
 
@@ -824,6 +890,13 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 				res.readyAt = time.Now()
 				_ = geminiWS.SetReadDeadline(time.Time{})
 				s.setActiveLive(lc)
+				if attempt > 1 {
+					slog.Info("Voice Live reconnected",
+						"session_id", RedactUserID(s.cfg.SessionID),
+						"attempt", attempt,
+						"reason", reconnectReason,
+					)
+				}
 				if err := browserWriter.SendJSON(ctx, map[string]any{"type": "ready"}); err != nil {
 					res.err = err
 					return res
@@ -870,6 +943,9 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 							b64, _ := inline["data"].(string)
 							if b64 != "" {
 								if audioBytes, err := base64.StdEncoding.DecodeString(b64); err == nil && len(audioBytes) > 0 {
+									s.mu.Lock()
+									lc.stats.modelAudioChunks++
+									s.mu.Unlock()
 									// Non-blocking binary send so a slow consumer never deadlocks Gemini reader.
 									browserWriter.TrySendBinary(audioBytes)
 								}
@@ -882,7 +958,10 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 			if outTrans, ok := sc["outputTranscription"].(map[string]any); ok {
 				t, _ := outTrans["text"].(string)
 				if t != "" {
-					s.setModelTurnActive(true)
+					s.mu.Lock()
+					s.modelTurnActive = true
+					lc.stats.modelTextChunks++
+					s.mu.Unlock()
 					aiTextAccum = append(aiTextAccum, t)
 					_ = browserWriter.SendJSON(ctx, map[string]string{
 						"type": "text_chunk",
@@ -894,6 +973,9 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 			if inTrans, ok := sc["inputTranscription"].(map[string]any); ok {
 				t, _ := inTrans["text"].(string)
 				if t != "" {
+					s.mu.Lock()
+					lc.stats.inputTranscripts++
+					s.mu.Unlock()
 					userTextAccum = append(userTextAccum, t)
 					_ = browserWriter.SendJSON(ctx, map[string]string{
 						"type": "user_transcript",
@@ -902,16 +984,28 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 				}
 			}
 
+			if gc, _ := sc["generationComplete"].(bool); gc {
+				s.mu.Lock()
+				lc.stats.generationCompletes++
+				s.mu.Unlock()
+			}
+
 			if inter, _ := sc["interrupted"].(bool); inter {
 				turnInterrupted = true
-				s.setModelTurnActive(false)
+				s.mu.Lock()
+				s.modelTurnActive = false
+				lc.stats.interrupteds++
+				s.mu.Unlock()
 				_ = browserWriter.SendJSON(ctx, map[string]string{
 					"type": "interrupted",
 				})
 			}
 
 			if tc, _ := sc["turnComplete"].(bool); tc {
-				s.setModelTurnActive(false)
+				s.mu.Lock()
+				s.modelTurnActive = false
+				lc.stats.turnCompletes++
+				s.mu.Unlock()
 				if turnInterrupted || s.consumeInterrupted() {
 					turnInterrupted = false
 					aiTextAccum = nil
@@ -938,6 +1032,9 @@ func (s *Session) runLiveAttempt(ctx context.Context, browserWriter *wsWriter, r
 		// is observed immediately without waiting for slow tools; responses sent through geminiWriter.
 		if tc, ok := raw["toolCall"].(map[string]any); ok && s.cfg.ToolHandler != nil {
 			if fcs, ok := tc["functionCalls"].([]any); ok && len(fcs) > 0 {
+				s.mu.Lock()
+				lc.stats.toolCalls++
+				s.mu.Unlock()
 				callsCopy := make([]any, len(fcs))
 				copy(callsCopy, fcs)
 				s.toolWG.Add(1)
@@ -988,4 +1085,18 @@ func extractCloseCode(err error) int {
 		return ce.Code
 	}
 	return 0
+}
+
+func extractCloseReason(err error, apiKey string) string {
+	if err == nil {
+		return ""
+	}
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		if ce.Text == "" {
+			return ""
+		}
+		return SanitizeClientErrorField(SanitizeErrorString(ce.Text, apiKey), 120)
+	}
+	return SanitizeClientErrorField(SanitizeErrorString(err.Error(), apiKey), 120)
 }
