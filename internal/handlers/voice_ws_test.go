@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -220,8 +221,8 @@ func TestVoiceWS_ReadyAndPTTActivityStateMachine(t *testing.T) {
 	_ = conn.WriteJSON(map[string]any{"type": "start_of_speech"})
 	// Duplicate start_of_speech -> must be ignored
 	_ = conn.WriteJSON(map[string]any{"type": "start_of_speech"})
-	// Audio inside activity -> must be forwarded
-	_ = conn.WriteMessage(websocket.BinaryMessage, []byte{0x01, 0x02})
+	// Audio inside activity (>= 300ms / 9600 bytes) -> must trigger activityStart and be forwarded
+	_ = conn.WriteMessage(websocket.BinaryMessage, bytes.Repeat([]byte{0x01, 0x02}, 4800))
 	// End activity -> must be forwarded
 	_ = conn.WriteJSON(map[string]any{"type": "end_of_speech"})
 	// Audio after end -> must be dropped
@@ -776,7 +777,8 @@ func TestVoiceWS_DelegateLogsNoRawUserID(t *testing.T) {
 
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/voice/delegate-log"
+	const rawSessionPathID = "U-raw-path-session-id-7777"
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/voice/" + rawSessionPathID
 
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Origin": []string{"https://app.example.com"}})
 	if err != nil {
@@ -821,6 +823,9 @@ func TestVoiceWS_DelegateLogsNoRawUserID(t *testing.T) {
 	logMu.Unlock()
 	if strings.Contains(logs, rawUserID) {
 		t.Fatalf("logs leaked raw verified user ID %q!\nlogs:\n%s", rawUserID, logs)
+	}
+	if strings.Contains(logs, rawSessionPathID) {
+		t.Fatalf("logs leaked raw session_id path value %q!\nlogs:\n%s", rawSessionPathID, logs)
 	}
 }
 

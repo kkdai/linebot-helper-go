@@ -12,7 +12,7 @@ Compatible with today's message names; additions are marked NEW. All text frames
 ## Server -> browser
 - Binary frames: PCM16 mono 24 kHz audio.
 - NEW `{"type":"ready"}`: sent after init is accepted AND the Gemini Live setup completed. The client must not start streaming mic audio before it. Also sent again after every `session_reset` once the new Live session is ready.
-- `{"type":"text_chunk","text":string}`, `{"type":"user_transcript","text":string}` (cumulative), `{"type":"interrupted"}`, `{"type":"turn_complete"}`.
+- `{"type":"text_chunk","text":string}`, `{"type":"user_transcript","text":string}` (cumulative), `{"type":"interrupted"}`, `{"type":"turn_complete"}`, `{"type":"too_short"}` (PTT press released before reaching the 300 ms / 9600-byte minimum speech threshold; nothing was sent to Gemini Live).
 - NEW `{"type":"session_reset","reason":"goaway"|"upstream_failure"}`: the Live session was replaced. The client releases the mic and clears turn state, then waits for `ready`; in handsfree mode it restarts recording after `ready`, in PTT it waits for the next press. The client never sends `end_of_speech` for an activity that began before the reset.
 - `{"type":"error","message":string,"fatal":bool}`: `fatal:true` means the server closes the socket after it and the client must not auto-reconnect more than the bounded policy; `fatal:false` is informational. NEW field `fatal`.
 
@@ -22,7 +22,7 @@ Compatible with today's message names; additions are marked NEW. All text frames
 
 ## Server guarantees (tested)
 - One writer per Gemini socket and one writer per browser socket. One reader per socket for the whole session lifetime, across Live reconnects.
-- PTT activity state machine: audio outside an open activity is dropped; duplicate start and orphan end are ignored; state resets on every new Live session.
+- PTT activity state machine: audio outside an open activity is dropped; duplicate start and orphan end are ignored; `start_of_speech` buffers audio until at least 300 ms (9600 bytes) of PCM16 16 kHz mono audio accumulates before emitting `activityStart` + buffered audio (preventing empty-turn 1007 errors); releasing before the threshold drops the buffer and sends `{"type":"too_short"}`; state and buffer reset on every new Live session.
 - A Live session that ended with an error never has its resume handle stored; stored handles for that user are dropped. Connect-with-handle failure retries once without a handle.
 - Recovery from a failed Live session: send `session_reset`, back off 0.5 s, reconnect fresh. At most 3 consecutive recoveries where each session lived < 30 s, then `error` with `fatal:true`.
 - GoAway: reconnect with the latest resume handle, send `session_reset` reason `goaway`.

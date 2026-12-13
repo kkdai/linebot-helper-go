@@ -107,6 +107,7 @@ func (s *Server) checkVoiceOrigin(r *http.Request) bool {
 
 func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 	sessionID := r.PathValue("session_id")
+	redactedSession := voice.RedactUserID(sessionID)
 	upgrader := websocket.Upgrader{
 		CheckOrigin: s.checkVoiceOrigin,
 	}
@@ -115,14 +116,14 @@ func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer browserWS.Close()
-	slog.Info("Voice WS connected", "session_id", sessionID)
+	slog.Info("Voice WS connected", "session_id", redactedSession)
 
 	browserWS.SetReadLimit(voice.InitReadLimit)
 	_ = browserWS.SetReadDeadline(time.Now().Add(voiceInitTimeout))
 	_, initBytes, err := browserWS.ReadMessage()
 	if err != nil {
 		if errors.Is(err, websocket.ErrReadLimit) {
-			slog.Warn("Voice WS init frame exceeded read limit", "session_id", sessionID)
+			slog.Warn("Voice WS init frame exceeded read limit", "session_id", redactedSession)
 			return
 		}
 		voice.WriteFatalErrorAndClose(browserWS, "初始化逾時")
@@ -156,20 +157,20 @@ func (s *Server) handleVoiceWS(w http.ResponseWriter, r *http.Request) {
 			channelID = s.Config.LineLoginChannelID
 		}
 		if channelID == "" {
-			slog.Warn("Voice WS rejected: LINE_LOGIN_CHANNEL_ID not configured", "session_id", sessionID)
+			slog.Warn("Voice WS rejected: LINE_LOGIN_CHANNEL_ID not configured", "session_id", redactedSession)
 			voice.WriteFatalErrorAndClose(browserWS, "語音服務未啟用驗證")
 			return
 		}
 		verifiedSub, err := voice.VerifyLineIDToken(r.Context(), nil, lineIDTokenVerifyURL, initData.IDToken, channelID)
 		if err != nil {
-			slog.Warn("Voice WS auth failed", "session_id", sessionID, "error", err)
+			slog.Warn("Voice WS auth failed", "session_id", redactedSession, "error", err)
 			voice.WriteFatalErrorAndClose(browserWS, "身份驗證失敗")
 			return
 		}
 		userID = verifiedSub
 		if initData.UserID != "" && initData.UserID != verifiedSub {
 			slog.Warn("Voice WS user_id mismatch with verified token",
-				"session_id", sessionID,
+				"session_id", redactedSession,
 				"claimed_user", voice.RedactUserID(initData.UserID),
 				"verified_user", voice.RedactUserID(verifiedSub),
 			)
