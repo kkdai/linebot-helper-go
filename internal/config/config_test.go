@@ -49,4 +49,39 @@ func TestLoadFromEnv_SuccessAndDefaults(t *testing.T) {
 	if !cfg.EnableGrounding || !cfg.EnableMapsGrounding {
 		t.Errorf("expected grounding flags to default to true")
 	}
+	if cfg.VoiceAllowUnauthenticated {
+		t.Errorf("expected VoiceAllowUnauthenticated to default to false")
+	}
+	if cfg.LineLoginChannelID != "" {
+		t.Errorf("expected LineLoginChannelID to default to empty, got %q", cfg.LineLoginChannelID)
+	}
+}
+
+func TestLoadFromEnv_VoiceAuthConfig(t *testing.T) {
+	t.Setenv("ChannelSecret", "sec")
+	t.Setenv("ChannelAccessToken", "tok")
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "proj")
+	t.Setenv("LINE_USER_ID", "uid")
+	t.Setenv("ChannelAccessTokenHF", "hftok")
+	t.Setenv("LINE_LOGIN_CHANNEL_ID", "2000123456")
+	t.Setenv("VOICE_ALLOW_UNAUTHENTICATED", "true")
+	t.Setenv("VOICE_ALLOWED_ORIGINS", "https://a.example.com, https://b.example.com , ")
+	t.Setenv("APP_BASE_URL", "https://voice.example.com")
+
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.LineLoginChannelID != "2000123456" {
+		t.Errorf("expected LineLoginChannelID=2000123456, got %q", cfg.LineLoginChannelID)
+	}
+	if !cfg.VoiceAllowUnauthenticated {
+		t.Errorf("expected VoiceAllowUnauthenticated=true")
+	}
+	if cfg.AppBaseURL != "https://voice.example.com" {
+		t.Errorf("expected AppBaseURL=https://voice.example.com, got %q", cfg.AppBaseURL)
+	}
+	if len(cfg.VoiceAllowedOrigins) != 2 || cfg.VoiceAllowedOrigins[0] != "https://a.example.com" || cfg.VoiceAllowedOrigins[1] != "https://b.example.com" {
+		t.Errorf("unexpected VoiceAllowedOrigins: %+v", cfg.VoiceAllowedOrigins)
+	}
 }

@@ -26,12 +26,16 @@ type Config struct {
 	GoogleAIAPIKey string
 
 	// Optional integrations
-	FirecrawlKey         string
-	GitHubToken          string
-	SingleFilePath       string
-	LiffID               string
-	WebhookSigningSecret string
-	WebhookDomain        string
+	FirecrawlKey              string
+	GitHubToken               string
+	SingleFilePath            string
+	LiffID                    string
+	LineLoginChannelID        string
+	VoiceAllowUnauthenticated bool
+	VoiceAllowedOrigins       []string
+	AppBaseURL                string
+	WebhookSigningSecret      string
+	WebhookDomain             string
 
 	// Agent / Model settings
 	ChatModel             string
@@ -50,23 +54,23 @@ type Config struct {
 func LoadFromEnv() (*Config, error) {
 	channelSecret := os.Getenv("ChannelSecret")
 	if channelSecret == "" {
-		return nil, fmt.Errorf("Specify ChannelSecret as environment variable.")
+		return nil, fmt.Errorf("specify ChannelSecret as environment variable")
 	}
 	channelAccessToken := os.Getenv("ChannelAccessToken")
 	if channelAccessToken == "" {
-		return nil, fmt.Errorf("Specify ChannelAccessToken as environment variable.")
+		return nil, fmt.Errorf("specify ChannelAccessToken as environment variable")
 	}
 	project := os.Getenv("GOOGLE_CLOUD_PROJECT")
 	if project == "" {
-		return nil, fmt.Errorf("Specify GOOGLE_CLOUD_PROJECT as environment variable for Vertex AI.")
+		return nil, fmt.Errorf("specify GOOGLE_CLOUD_PROJECT as environment variable for Vertex AI")
 	}
 	lineUserID := os.Getenv("LINE_USER_ID")
 	if lineUserID == "" {
-		return nil, fmt.Errorf("Specify LINE_USER_ID as environment variable.")
+		return nil, fmt.Errorf("specify LINE_USER_ID as environment variable")
 	}
 	channelAccessTokenHF := os.Getenv("ChannelAccessTokenHF")
 	if channelAccessTokenHF == "" {
-		return nil, fmt.Errorf("Specify HuggingFace ChannelAccessToken as environment variable.")
+		return nil, fmt.Errorf("specify HuggingFace ChannelAccessToken as environment variable")
 	}
 
 	apiKey := os.Getenv("GOOGLE_AI_API_KEY")
@@ -75,30 +79,34 @@ func LoadFromEnv() (*Config, error) {
 	}
 
 	return &Config{
-		Port:                  envOrDefault("PORT", "8080"),
-		ChannelSecret:         channelSecret,
-		ChannelAccessToken:    channelAccessToken,
-		ChannelAccessTokenHF:  channelAccessTokenHF,
-		LineUserID:            lineUserID,
-		GoogleCloudProject:    project,
-		GoogleCloudLocation:   envOrDefault("GOOGLE_CLOUD_LOCATION", "global"),
-		GoogleAIAPIKey:        apiKey,
-		FirecrawlKey:          os.Getenv("firecrawl_key"),
-		GitHubToken:           os.Getenv("GITHUB_TOKEN"),
-		SingleFilePath:        envOrDefault("SINGLEFILE_PATH", "single-file"),
-		LiffID:                os.Getenv("LIFF_ID"),
-		WebhookSigningSecret:  os.Getenv("WEBHOOK_SIGNING_SECRET"),
-		WebhookDomain:         os.Getenv("WEBHOOK_DOMAIN"),
-		ChatModel:             envOrDefault("CHAT_MODEL", "gemini-3.1-flash-lite"),
-		OrchestratorModel:     envOrDefault("ORCHESTRATOR_MODEL", "gemini-4-hydrogen"),
-		FastModel:             envOrDefault("FAST_MODEL", "gemini-3.1-flash-lite"),
-		VoiceModel:            envOrDefault("VOICE_MODEL", "gemini-3.8-live"),
-		SessionTimeoutMinutes: envIntOrDefault("SESSION_TIMEOUT_MINUTES", 30),
-		MaxHistoryLength:      envIntOrDefault("MAX_HISTORY_LENGTH", 20),
-		MaxOutputTokens:       envIntOrDefault("MAX_OUTPUT_TOKENS", 2048),
-		Temperature:           envFloatOrDefault("AGENT_TEMPERATURE", 0.7),
-		EnableGrounding:       envBoolOrDefault("ENABLE_GROUNDING", true),
-		EnableMapsGrounding:   envBoolOrDefault("ENABLE_MAPS_GROUNDING", true),
+		Port:                      envOrDefault("PORT", "8080"),
+		ChannelSecret:             channelSecret,
+		ChannelAccessToken:        channelAccessToken,
+		ChannelAccessTokenHF:      channelAccessTokenHF,
+		LineUserID:                lineUserID,
+		GoogleCloudProject:        project,
+		GoogleCloudLocation:       envOrDefault("GOOGLE_CLOUD_LOCATION", "global"),
+		GoogleAIAPIKey:            apiKey,
+		FirecrawlKey:              os.Getenv("firecrawl_key"),
+		GitHubToken:               os.Getenv("GITHUB_TOKEN"),
+		SingleFilePath:            envOrDefault("SINGLEFILE_PATH", "single-file"),
+		LiffID:                    os.Getenv("LIFF_ID"),
+		LineLoginChannelID:        os.Getenv("LINE_LOGIN_CHANNEL_ID"),
+		VoiceAllowUnauthenticated: envBoolOrDefault("VOICE_ALLOW_UNAUTHENTICATED", false),
+		VoiceAllowedOrigins:       envCSV("VOICE_ALLOWED_ORIGINS"),
+		AppBaseURL:                os.Getenv("APP_BASE_URL"),
+		WebhookSigningSecret:      os.Getenv("WEBHOOK_SIGNING_SECRET"),
+		WebhookDomain:             os.Getenv("WEBHOOK_DOMAIN"),
+		ChatModel:                 envOrDefault("CHAT_MODEL", "gemini-3.1-flash-lite"),
+		OrchestratorModel:         envOrDefault("ORCHESTRATOR_MODEL", "gemini-4-hydrogen"),
+		FastModel:                 envOrDefault("FAST_MODEL", "gemini-3.1-flash-lite"),
+		VoiceModel:                envOrDefault("VOICE_MODEL", "gemini-3.8-live"),
+		SessionTimeoutMinutes:     envIntOrDefault("SESSION_TIMEOUT_MINUTES", 30),
+		MaxHistoryLength:          envIntOrDefault("MAX_HISTORY_LENGTH", 20),
+		MaxOutputTokens:           envIntOrDefault("MAX_OUTPUT_TOKENS", 2048),
+		Temperature:               envFloatOrDefault("AGENT_TEMPERATURE", 0.7),
+		EnableGrounding:           envBoolOrDefault("ENABLE_GROUNDING", true),
+		EnableMapsGrounding:       envBoolOrDefault("ENABLE_MAPS_GROUNDING", true),
 	}, nil
 }
 
@@ -132,4 +140,18 @@ func envBoolOrDefault(key string, def bool) bool {
 		return strings.EqualFold(v, "true") || v == "1"
 	}
 	return def
+}
+
+func envCSV(key string) []string {
+	v := os.Getenv(key)
+	if v == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }

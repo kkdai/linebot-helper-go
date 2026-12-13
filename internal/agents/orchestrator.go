@@ -12,6 +12,7 @@ import (
 	"github.com/kkdai/linebot-helper-go/internal/config"
 	"github.com/kkdai/linebot-helper-go/internal/gemini"
 	"github.com/kkdai/linebot-helper-go/internal/loader"
+	"github.com/kkdai/linebot-helper-go/internal/redact"
 	"github.com/kkdai/linebot-helper-go/internal/services"
 	"google.golang.org/adk/agent"
 	"google.golang.org/adk/agent/llmagent"
@@ -181,7 +182,7 @@ func (o *Orchestrator) ProcessText(ctx context.Context, userID, message, mode st
 		mode = "normal"
 	}
 	intents := o.DetectIntents(message)
-	slog.Info("Detected intents", "count", len(intents), "user_id", userID)
+	slog.Info("Detected intents", "count", len(intents), "user_id", redact.UserID(userID))
 
 	responses := make([]AgentResponse, len(intents))
 	if len(intents) == 1 {

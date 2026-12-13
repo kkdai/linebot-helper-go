@@ -1,0 +1,29 @@
+# Voice WebSocket protocol v2 (`GET /ws/voice/{session_id}` upgrade)
+
+Compatible with today's message names; additions are marked NEW. All text frames are JSON `{"type": ...}`.
+
+## Browser -> server
+1. First frame, within 15 s: `{"type":"init","user_id":string,"id_token":string,"lat":number?,"lng":number?,"handsfree":bool,"vad_sensitivity":"low"|null}`.
+   - NEW `id_token`: LIFF ID token (`liff.getIDToken()`). The server verifies it with LINE and uses the verified `sub` as the user id. The client-supplied `user_id` is ignored for anything except logging a mismatch.
+2. Binary frames: PCM16 mono 16 kHz audio. Only legal after `ready` (below).
+3. `{"type":"start_of_speech"}` / `{"type":"end_of_speech"}`: PTT only. Ignored in handsfree.
+4. `{"type":"text","text":string}`, `{"type":"interrupt"}`, `{"type":"client_error","where":string,"name":string,"message":string,"ua":string}` (log only, fields clipped, newlines stripped).
+
+## Server -> browser
+- Binary frames: PCM16 mono 24 kHz audio.
+- NEW `{"type":"ready"}`: sent after init is accepted AND the Gemini Live setup completed. The client must not start streaming mic audio before it. Also sent again after every `session_reset` once the new Live session is ready.
+- `{"type":"text_chunk","text":string}`, `{"type":"user_transcript","text":string}` (cumulative), `{"type":"interrupted"}`, `{"type":"turn_complete"}`.
+- NEW `{"type":"session_reset","reason":"goaway"|"upstream_failure"}`: the Live session was replaced. The client releases the mic and clears turn state, then waits for `ready`; in handsfree mode it restarts recording after `ready`, in PTT it waits for the next press. The client never sends `end_of_speech` for an activity that began before the reset.
+- `{"type":"error","message":string,"fatal":bool}`: `fatal:true` means the server closes the socket after it and the client must not auto-reconnect more than the bounded policy; `fatal:false` is informational. NEW field `fatal`.
+
+## Liveness
+- Server sends WebSocket ping every 20 s and requires a pong within 60 s, else closes. The client uses browser-native pong (nothing to implement).
+- Client reconnect policy: exponential backoff 1 s, 2 s, 4 s, 8 s (cap 15 s) with jitter, reset after a connection stays up 30 s, give up after 5 consecutive failures with a visible "reconnect" button.
+
+## Server guarantees (tested)
+- One writer per Gemini socket and one writer per browser socket. One reader per socket for the whole session lifetime, across Live reconnects.
+- PTT activity state machine: audio outside an open activity is dropped; duplicate start and orphan end are ignored; state resets on every new Live session.
+- A Live session that ended with an error never has its resume handle stored; stored handles for that user are dropped. Connect-with-handle failure retries once without a handle.
+- Recovery from a failed Live session: send `session_reset`, back off 0.5 s, reconnect fresh. At most 3 consecutive recoveries where each session lived < 30 s, then `error` with `fatal:true`.
+- GoAway: reconnect with the latest resume handle, send `session_reset` reason `goaway`.
+- Browser disconnect cancels everything within 2 s; no goroutine outlives the handler.

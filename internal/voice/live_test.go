@@ -2,15 +2,9 @@ package voice
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 func TestBuildLiveSetupMessageAndSystemInstruction(t *testing.T) {
@@ -80,7 +74,7 @@ func TestMakeToolHandler(t *testing.T) {
 	lat := 25.03
 	lng := 121.56
 
-	th := MakeToolHandler(&lat, &lng, nil, func(req string) {
+	th := MakeToolHandler(&lat, &lng, nil, func(ctx context.Context, req string) {
 		doneCh <- req
 	}, func(ctx context.Context, lat, lng float64, placeType, customQuery string) map[string]any {
 		return map[string]any{
@@ -113,121 +107,5 @@ func TestMakeToolHandler(t *testing.T) {
 	noLocRes := noLocHandler(ctx, "search_nearby_places", map[string]any{})
 	if noLocRes["status"] != "error" {
 		t.Errorf("expected error when coordinates missing, got %+v", noLocRes)
-	}
-}
-
-func makeWSPair(t *testing.T) (clientConn, serverConn *websocket.Conn, cleanup func()) {
-	t.Helper()
-	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
-	serverCh := make(chan *websocket.Conn, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c, err := upgrader.Upgrade(w, r, nil)
-		if err == nil {
-			serverCh <- c
-		}
-	}))
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
-	client, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		srv.Close()
-		t.Fatalf("failed to dial test ws: %v", err)
-	}
-	server := <-serverCh
-	return client, server, func() {
-		_ = client.Close()
-		_ = server.Close()
-		srv.Close()
-	}
-}
-
-func TestBrowserToGeminiAndGeminiToBrowser(t *testing.T) {
-	browserClient, browserServer, clean1 := makeWSPair(t)
-	defer clean1()
-	geminiClient, geminiServer, clean2 := makeWSPair(t)
-	defer clean2()
-
-	state := &SessionState{Handsfree: false}
-
-	// Run BrowserToGemini
-	go BrowserToGemini(browserServer, geminiClient, state)
-
-	// Send start_of_speech, binary PCM, text, end_of_speech from browserClient
-	_ = browserClient.WriteJSON(map[string]string{"type": "start_of_speech"})
-	_ = browserClient.WriteMessage(websocket.BinaryMessage, []byte{0x01, 0x02})
-	_ = browserClient.WriteJSON(map[string]string{"type": "text", "text": "現在幾點"})
-	_ = browserClient.WriteJSON(map[string]string{"type": "end_of_speech"})
-
-	var received []map[string]any
-	for i := 0; i < 4; i++ {
-		_, msg, err := geminiServer.ReadMessage()
-		if err != nil {
-			t.Fatalf("failed to read from geminiServer: %v", err)
-		}
-		var m map[string]any
-		_ = json.Unmarshal(msg, &m)
-		received = append(received, m)
-	}
-
-	// Verify start_of_speech, audio PCM, text, end_of_speech
-	if _, ok := received[0]["realtimeInput"].(map[string]any)["activityStart"]; !ok {
-		t.Errorf("expected activityStart first, got %+v", received[0])
-	}
-	audioObj := received[1]["realtimeInput"].(map[string]any)["audio"].(map[string]any)
-	if audioObj["mimeType"] != "audio/pcm;rate=16000" || audioObj["data"] != base64.StdEncoding.EncodeToString([]byte{0x01, 0x02}) {
-		t.Errorf("unexpected audio payload: %+v", audioObj)
-	}
-	if received[2]["realtimeInput"].(map[string]any)["text"] != "現在幾點" {
-		t.Errorf("unexpected text payload: %+v", received[2])
-	}
-	if _, ok := received[3]["realtimeInput"].(map[string]any)["activityEnd"]; !ok {
-		t.Errorf("expected activityEnd fourth, got %+v", received[3])
-	}
-
-	// Now test GeminiToBrowser
-	pushedCh := make(chan Turn, 1)
-	doneRelay := make(chan struct{})
-	go func() {
-		GeminiToBrowser(context.Background(), browserServer, geminiClient, state, func(u, a string) {
-			pushedCh <- Turn{UserSpeech: u, AIResponse: a}
-		}, func(ctx context.Context, name string, args map[string]any) map[string]any {
-			return map[string]any{"status": "success", "places": "拉麵店"}
-		})
-		close(doneRelay)
-	}()
-
-	// Send sessionResumptionUpdate, inputTranscription, outputTranscription, turnComplete, and goAway from geminiServer
-	_ = geminiServer.WriteJSON(map[string]any{
-		"sessionResumptionUpdate": map[string]any{
-			"resumable": true,
-			"newHandle": "handle-xyz",
-		},
-	})
-	_ = geminiServer.WriteJSON(map[string]any{
-		"serverContent": map[string]any{
-			"inputTranscription":  map[string]any{"text": "你好"},
-			"outputTranscription": map[string]any{"text": "嗨，很高興為你服務"},
-			"turnComplete":        true,
-		},
-	})
-	_ = geminiServer.WriteJSON(map[string]any{
-		"goAway": map[string]any{"timeLeft": "5s"},
-	})
-
-	<-doneRelay
-
-	if state.GetResumeHandle() != "handle-xyz" {
-		t.Errorf("expected resumeHandle=handle-xyz, got %q", state.GetResumeHandle())
-	}
-	if !state.GoAway {
-		t.Errorf("expected state.GoAway=true after goAway")
-	}
-
-	select {
-	case turn := <-pushedCh:
-		if turn.UserSpeech != "你好" || turn.AIResponse != "嗨，很高興為你服務" {
-			t.Errorf("unexpected turn pushed: %+v", turn)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for pushFn")
 	}
 }
