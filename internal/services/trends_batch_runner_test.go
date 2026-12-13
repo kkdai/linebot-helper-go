@@ -137,7 +137,7 @@ func TestTrendsBatchRunnerEndToEnd(t *testing.T) {
 		TrendsBatchConfig{
 			TimeRange:              "weekly",
 			Limit:                  10,
-			Model:                  "gemini-2.5-flash",
+			Model:                  "gemini-3.8-flash",
 			GitHubToken:            "fake-gh-token",
 			LineUserID:             "U1234567890",
 			AppBaseURL:             "https://bot.example.com",

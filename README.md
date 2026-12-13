@@ -23,7 +23,7 @@ LINE Bot 智能助手（Go 1.26 改寫版），整合 **Google ADK for Go (`goog
 - **Gemini Batch API 美食深度分析**：
   - 結合 Maps Grounding 與 Google Search Grounding 蒐集餐廳評論，提交 Gemini Batch API 批次分析，支援 Static HMAC Webhook、Dynamic RS256 JWKS Webhook 與 60 秒背景輪詢
 - **LIFF 即時雙向語音助手**：
-  - `/liff/` 前端與 `/ws/voice/{session_id}` WebSocket 雙向串流（`gemini-3.1-flash-live-preview`），支援 Push-to-Talk、免持自動 VAD、Barge-in 打斷、Session Resumption、Context Window Compression 與 Live Tool Calling
+  - `/liff/` 前端與 `/ws/voice/{session_id}` WebSocket 雙向串流（`gemini-3.8-live`），支援 Push-to-Talk、免持自動 VAD、Barge-in 打斷、Session Resumption、Context Window Compression 與 Live Tool Calling
 - **GCP Batch 每週 GitHub Trending 追蹤與研析（`cmd/trends-batch`）**：
   - 獨立批次執行檔（`/app/trends-batch`），實作五階段處理管線（GitHub Trending 爬蟲與 REST API 擴充 → GCS/Firestore 歷程差異比對 `NEW`/`RISING`/`CONTINUOUS` → Gemini 結構化趨勢研析 → 繁中 Markdown 與 `/reports/{report_id}` 網頁報告編譯 → LINE Flex Message Carousel 推播）
 

@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	DefaultVoiceModel = "gemini-3.1-flash-live-preview"
+	DefaultVoiceModel = "gemini-3.8-live"
 	DefaultVoiceName  = "Aoede"
 	VoiceResumeTTL    = 900 * time.Second
 )
