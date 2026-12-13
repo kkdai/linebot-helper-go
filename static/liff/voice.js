@@ -238,19 +238,22 @@ class AudioPlayer {
 class WakeLockController {
   constructor() {
     this.sentinel = null;
-    this.acquiring = false;
+    this.wanted = false;
+    this.requestId = 0;
   }
 
   async acquire() {
-    if (this.sentinel || this.acquiring) return;
+    this.wanted = true;
+    if (this.sentinel) return;
     if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
       return;
     }
-    this.acquiring = true;
+    const reqId = ++this.requestId;
     try {
       const sentinel = await navigator.wakeLock.request('screen');
-      // If handsfree was turned off or page was hidden while awaiting, release immediately.
-      if (!state.handsfree || state.hidden) {
+      // If release() was called (or a newer request superseded this one) while
+      // request() was in flight, immediately release the late-arriving sentinel.
+      if (!this.wanted || reqId !== this.requestId) {
         sentinel.release().catch(() => {});
         return;
       }
@@ -260,12 +263,12 @@ class WakeLockController {
       });
     } catch {
       // Wake Lock may be denied by battery saver or browser policy; non-fatal.
-    } finally {
-      this.acquiring = false;
     }
   }
 
   release() {
+    this.wanted = false;
+    this.requestId++;
     if (this.sentinel) {
       const s = this.sentinel;
       this.sentinel = null;
@@ -623,7 +626,11 @@ function showError(msg) {
 // ── Event wiring ──────────────────────────────────────────────────────────
 function setupControls() {
   const onPressStart = (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
+    if (typeof micBtn.setPointerCapture === 'function' && typeof e.pointerId === 'number') {
+      try { micBtn.setPointerCapture(e.pointerId); } catch {}
+    }
     dispatch({ type: 'PTT_START' });
   };
   const onPressEnd = (e) => {
@@ -631,11 +638,10 @@ function setupControls() {
     dispatch({ type: 'PTT_END' });
   };
 
-  micBtn.addEventListener('mousedown', onPressStart);
-  micBtn.addEventListener('mouseup', onPressEnd);
-  micBtn.addEventListener('touchstart', onPressStart, { passive: false });
-  micBtn.addEventListener('touchend', onPressEnd, { passive: false });
-  micBtn.addEventListener('touchcancel', onPressEnd, { passive: false });
+  micBtn.addEventListener('pointerdown', onPressStart);
+  micBtn.addEventListener('pointerup', onPressEnd);
+  micBtn.addEventListener('pointercancel', onPressEnd);
+  micBtn.addEventListener('lostpointercapture', onPressEnd);
 
   handsfreeToggle.addEventListener('click', () => {
     dispatch({ type: 'TOGGLE_HANDSFREE' });

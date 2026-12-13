@@ -41,6 +41,7 @@ export function createInitialState(overrides = {}) {
     vadSensitivity: null,
     connectionId: 0,
     sessionEpoch: 0,
+    pttHeld: false,
     pttActivityEpoch: null,
     micToken: 0,
     micPending: false,
@@ -62,7 +63,7 @@ export function createInitialState(overrides = {}) {
 export function canStreamAudio(state) {
   if (!state.micActive) return false;
   if (state.phase === PHASE.RECORDING) return true;
-  if (state.handsfree && state.phase === PHASE.AI_SPEAKING) return true;
+  if (state.handsfree && state.phase === PHASE.AI_SPEAKING && !state.hidden) return true;
   return false;
 }
 
@@ -85,6 +86,27 @@ function isConnectedOrConnecting(phase) {
 }
 
 /**
+ * Ensure handsfree mode has an active or pending mic and wake lock when entering RECORDING.
+ */
+function ensureHandsfreeMic(state, effects) {
+  effects.push({ type: 'acquire_wake_lock' });
+  if (state.micActive || state.micPending) {
+    return {
+      micToken: state.micToken,
+      micPending: state.micPending,
+      micActive: state.micActive,
+    };
+  }
+  const nextMicToken = state.micToken + 1;
+  effects.push({ type: 'acquire_mic', micToken: nextMicToken });
+  return {
+    micToken: nextMicToken,
+    micPending: true,
+    micActive: false,
+  };
+}
+
+/**
  * Single pure state transition function.
  * @param {ReturnType<typeof createInitialState>} state
  * @param {{ type: string, [key: string]: any }} event
@@ -97,29 +119,59 @@ export function transition(state, event, deps = {}) {
 
   switch (event.type) {
     case 'CONNECT': {
-      if (!state.online) {
-        return { state: { ...state, phase: PHASE.OFFLINE }, effects: [] };
+      const oldConnId = state.connectionId;
+      const cleanupEffects = [
+        { type: 'cancel_reconnect_timer' },
+        { type: 'cancel_stability_timer' },
+        { type: 'release_mic' },
+        { type: 'interrupt_playback' },
+        { type: 'reset_turn_bubbles' },
+        { type: 'release_wake_lock' },
+      ];
+      if (isConnectedOrConnecting(state.phase)) {
+        cleanupEffects.push({ type: 'close_ws', connectionId: oldConnId });
       }
-      const nextConnId = state.connectionId + 1;
+      if (!state.online) {
+        return {
+          state: {
+            ...state,
+            phase: PHASE.OFFLINE,
+            connectionId: oldConnId + 1,
+            sessionEpoch: state.sessionEpoch + 1,
+            pttHeld: false,
+            pttActivityEpoch: null,
+            micToken: state.micToken + 1,
+            micPending: false,
+            micActive: false,
+            connectedAt: null,
+          },
+          effects: cleanupEffects,
+        };
+      }
+      const nextConnId = oldConnId + 1;
+      cleanupEffects.push({ type: 'open_ws', connectionId: nextConnId });
       return {
         state: {
           ...state,
           phase: PHASE.CONNECTING,
           connectionId: nextConnId,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
+          micToken: state.micToken + 1,
+          micPending: false,
+          micActive: false,
           connectedAt: null,
         },
-        effects: [
-          { type: 'cancel_reconnect_timer' },
-          { type: 'cancel_stability_timer' },
-          { type: 'open_ws', connectionId: nextConnId },
-        ],
+        effects: cleanupEffects,
       };
     }
 
     case 'WS_OPEN': {
       if (event.connectionId !== state.connectionId) {
+        return { state, effects: [] };
+      }
+      if (state.phase !== PHASE.CONNECTING) {
         return { state, effects: [] };
       }
       // Stay in CONNECTING until SERVER_READY arrives.
@@ -160,32 +212,35 @@ export function transition(state, event, deps = {}) {
       }
 
       if (state.handsfree && !state.hidden) {
-        const nextMicToken = state.micToken + 1;
-        effects.push({ type: 'acquire_mic', micToken: nextMicToken });
-        effects.push({ type: 'acquire_wake_lock' });
+        const mic = ensureHandsfreeMic(state, effects);
         return {
           state: {
             ...state,
             phase: PHASE.RECORDING,
             connectedAt,
-            micToken: nextMicToken,
-            micPending: true,
-            micActive: false,
+            pttHeld: false,
             pttActivityEpoch: null,
+            ...mic,
           },
           effects,
         };
       }
 
-      if (!state.handsfree) {
-        effects.push({ type: 'release_wake_lock' });
+      // Not entering handsfree recording (either PTT or tab hidden): ensure no wake lock or stray mic.
+      effects.push({ type: 'release_wake_lock' });
+      if (state.micActive || state.micPending) {
+        effects.push({ type: 'release_mic' });
       }
       return {
         state: {
           ...state,
           phase: PHASE.READY,
           connectedAt,
+          pttHeld: false,
           pttActivityEpoch: null,
+          micToken: state.micActive || state.micPending ? state.micToken + 1 : state.micToken,
+          micPending: false,
+          micActive: false,
         },
         effects,
       };
@@ -193,6 +248,9 @@ export function transition(state, event, deps = {}) {
 
     case 'STABILITY_REACHED': {
       if (event.connectionId !== state.connectionId) {
+        return { state, effects: [] };
+      }
+      if (!isLiveSessionPhase(state.phase) || state.connectedAt === null) {
         return { state, effects: [] };
       }
       return {
@@ -223,10 +281,11 @@ export function transition(state, event, deps = {}) {
         state: {
           ...state,
           phase: PHASE.RECORDING,
+          pttHeld: true,
+          pttActivityEpoch: state.sessionEpoch,
           micToken: nextMicToken,
           micPending: true,
           micActive: false,
-          pttActivityEpoch: state.sessionEpoch,
         },
         effects: [
           { type: 'start_user_bubble', text: '🎤 說話中...' },
@@ -238,7 +297,9 @@ export function transition(state, event, deps = {}) {
 
     case 'PTT_END': {
       if (state.handsfree) return { state, effects: [] };
-      if (state.phase !== PHASE.RECORDING) return { state, effects: [] };
+      if (!state.pttHeld && state.phase !== PHASE.RECORDING) {
+        return { state, effects: [] };
+      }
 
       const effects = [{ type: 'release_mic' }];
       if (state.pttActivityEpoch === state.sessionEpoch) {
@@ -246,14 +307,16 @@ export function transition(state, event, deps = {}) {
       }
       effects.push({ type: 'finalize_user_bubble_pending' });
 
+      const nextPhase = isLiveSessionPhase(state.phase) ? PHASE.AI_SPEAKING : state.phase;
       return {
         state: {
           ...state,
-          phase: PHASE.AI_SPEAKING,
+          phase: nextPhase,
+          pttHeld: false,
+          pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
           micActive: false,
-          pttActivityEpoch: null,
         },
         effects,
       };
@@ -307,9 +370,10 @@ export function transition(state, event, deps = {}) {
           ...state,
           phase: nextPhase,
           handsfree: state.handsfree ? false : state.handsfree,
+          pttHeld: false,
+          pttActivityEpoch: null,
           micPending: false,
           micActive: false,
-          pttActivityEpoch: null,
         },
         effects,
       };
@@ -319,9 +383,22 @@ export function transition(state, event, deps = {}) {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
       if (!isLiveSessionPhase(state.phase)) return { state, effects: [] };
 
+      // While user is holding PTT, stay in RECORDING so the open activity and mic lifecycle
+      // remain intact until PTT_END.
+      if (!state.handsfree && state.pttHeld) {
+        return {
+          state,
+          effects: [{ type: 'play_audio', data: event.data }],
+        };
+      }
+
+      const effects = [{ type: 'play_audio', data: event.data }];
+      if (state.handsfree && !state.hidden) {
+        effects.push({ type: 'acquire_wake_lock' });
+      }
       return {
         state: { ...state, phase: PHASE.AI_SPEAKING },
-        effects: [{ type: 'play_audio', data: event.data }],
+        effects,
       };
     }
 
@@ -329,9 +406,20 @@ export function transition(state, event, deps = {}) {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
       if (!isLiveSessionPhase(state.phase)) return { state, effects: [] };
 
+      if (!state.handsfree && state.pttHeld) {
+        return {
+          state,
+          effects: [{ type: 'append_ai_text', text: event.text }],
+        };
+      }
+
+      const effects = [{ type: 'append_ai_text', text: event.text }];
+      if (state.handsfree && !state.hidden) {
+        effects.push({ type: 'acquire_wake_lock' });
+      }
       return {
         state: { ...state, phase: PHASE.AI_SPEAKING },
-        effects: [{ type: 'append_ai_text', text: event.text }],
+        effects,
       };
     }
 
@@ -349,14 +437,27 @@ export function transition(state, event, deps = {}) {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
       if (!isLiveSessionPhase(state.phase)) return { state, effects: [] };
 
-      const nextPhase =
-        state.handsfree && !state.hidden ? PHASE.RECORDING : PHASE.READY;
+      const effects = [
+        { type: 'interrupt_playback' },
+        { type: 'clear_ai_bubble' },
+      ];
+
+      if (!state.handsfree && state.pttHeld) {
+        return { state, effects };
+      }
+
+      if (state.handsfree && !state.hidden) {
+        const mic = ensureHandsfreeMic(state, effects);
+        return {
+          state: { ...state, phase: PHASE.RECORDING, ...mic },
+          effects,
+        };
+      }
+
+      effects.push({ type: 'release_wake_lock' });
       return {
-        state: { ...state, phase: nextPhase },
-        effects: [
-          { type: 'interrupt_playback' },
-          { type: 'clear_ai_bubble' },
-        ],
+        state: { ...state, phase: PHASE.READY },
+        effects,
       };
     }
 
@@ -364,11 +465,24 @@ export function transition(state, event, deps = {}) {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
       if (!isLiveSessionPhase(state.phase)) return { state, effects: [] };
 
-      const nextPhase =
-        state.handsfree && !state.hidden ? PHASE.RECORDING : PHASE.READY;
+      const effects = [{ type: 'reset_turn_bubbles' }];
+
+      if (!state.handsfree && state.pttHeld) {
+        return { state, effects };
+      }
+
+      if (state.handsfree && !state.hidden) {
+        const mic = ensureHandsfreeMic(state, effects);
+        return {
+          state: { ...state, phase: PHASE.RECORDING, ...mic },
+          effects,
+        };
+      }
+
+      effects.push({ type: 'release_wake_lock' });
       return {
-        state: { ...state, phase: nextPhase },
-        effects: [{ type: 'reset_turn_bubbles' }],
+        state: { ...state, phase: PHASE.READY },
+        effects,
       };
     }
 
@@ -381,55 +495,98 @@ export function transition(state, event, deps = {}) {
           ...state,
           phase: PHASE.RESETTING,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
           micActive: false,
+          connectedAt: null,
         },
         effects: [
+          { type: 'cancel_stability_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
+          { type: 'release_wake_lock' },
         ],
       };
     }
 
     case 'SERVER_ERROR': {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
+      if (!isConnectedOrConnecting(state.phase)) return { state, effects: [] };
 
+      if (event.fatal) {
+        // Fatal error: stop auto-reconnecting and enter FAILED directly so the user
+        // must click the reconnect button to start a new session.
+        const oldConnId = state.connectionId;
+        return {
+          state: {
+            ...state,
+            phase: PHASE.FAILED,
+            connectionId: oldConnId + 1,
+            sessionEpoch: state.sessionEpoch + 1,
+            pttHeld: false,
+            pttActivityEpoch: null,
+            micToken: state.micToken + 1,
+            micPending: false,
+            micActive: false,
+            connectedAt: null,
+          },
+          effects: [
+            { type: 'cancel_reconnect_timer' },
+            { type: 'cancel_stability_timer' },
+            { type: 'release_mic' },
+            { type: 'interrupt_playback' },
+            { type: 'reset_turn_bubbles' },
+            { type: 'release_wake_lock' },
+            { type: 'close_ws', connectionId: oldConnId },
+            { type: 'show_error', message: event.message || '語音服務發生錯誤' },
+          ],
+        };
+      }
+
+      // Non-fatal (informational) error: socket stays open, reset stability timer.
       const effects = [
+        { type: 'cancel_stability_timer' },
         { type: 'show_error', message: event.message || '語音服務發生錯誤' },
         { type: 'release_mic' },
         { type: 'interrupt_playback' },
         { type: 'reset_turn_bubbles' },
       ];
 
-      if (event.fatal) {
-        effects.push({ type: 'release_wake_lock' });
+      if (state.handsfree && !state.hidden && isLiveSessionPhase(state.phase)) {
+        // Handsfree stays listening: release & immediately re-acquire mic so UI and mic match.
+        const nextMicToken = state.micToken + 1;
+        effects.push({ type: 'acquire_mic', micToken: nextMicToken });
+        effects.push({ type: 'acquire_wake_lock' });
         return {
           state: {
             ...state,
-            phase: PHASE.RESETTING,
-            sessionEpoch: state.sessionEpoch + 1,
+            phase: PHASE.RECORDING,
+            pttHeld: false,
             pttActivityEpoch: null,
-            micToken: state.micToken + 1,
-            micPending: false,
+            micToken: nextMicToken,
+            micPending: true,
             micActive: false,
+            connectedAt: null,
           },
           effects,
         };
       }
 
-      // Informational (fatal: false): socket remains open.
+      effects.push({ type: 'release_wake_lock' });
       const nextPhase = isLiveSessionPhase(state.phase) ? PHASE.READY : state.phase;
       return {
         state: {
           ...state,
           phase: nextPhase,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
           micActive: false,
+          connectedAt: null,
         },
         effects,
       };
@@ -437,6 +594,7 @@ export function transition(state, event, deps = {}) {
 
     case 'WS_CLOSE': {
       if (event.connectionId !== state.connectionId) return { state, effects: [] };
+      if (!isConnectedOrConnecting(state.phase)) return { state, effects: [] };
 
       const baseEffects = [
         { type: 'release_mic' },
@@ -448,7 +606,9 @@ export function transition(state, event, deps = {}) {
 
       const cleaned = {
         ...state,
+        connectionId: state.connectionId + 1,
         sessionEpoch: state.sessionEpoch + 1,
+        pttHeld: false,
         pttActivityEpoch: null,
         micToken: state.micToken + 1,
         micPending: false,
@@ -506,6 +666,7 @@ export function transition(state, event, deps = {}) {
           ...state,
           connectionId: nextConnId,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           connectedAt: null,
         },
@@ -522,6 +683,7 @@ export function transition(state, event, deps = {}) {
           phase: PHASE.CONNECTING,
           connectionId: nextConnId,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
@@ -551,6 +713,7 @@ export function transition(state, event, deps = {}) {
           phase: PHASE.OFFLINE,
           connectionId: oldConnId + 1,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
@@ -570,7 +733,7 @@ export function transition(state, event, deps = {}) {
     }
 
     case 'ONLINE': {
-      if (state.phase === PHASE.OFFLINE || state.phase === PHASE.FAILED) {
+      if (state.phase === PHASE.OFFLINE) {
         const nextConnId = state.connectionId + 1;
         return {
           state: {
@@ -579,6 +742,7 @@ export function transition(state, event, deps = {}) {
             phase: PHASE.CONNECTING,
             connectionId: nextConnId,
             sessionEpoch: state.sessionEpoch + 1,
+            pttHeld: false,
             pttActivityEpoch: null,
             reconnectAttempt: 0,
             connectedAt: null,
@@ -600,7 +764,7 @@ export function transition(state, event, deps = {}) {
         const effects = [{ type: 'release_mic' }, { type: 'release_wake_lock' }];
         if (
           !state.handsfree &&
-          state.phase === PHASE.RECORDING &&
+          (state.pttHeld || state.phase === PHASE.RECORDING) &&
           state.pttActivityEpoch === state.sessionEpoch
         ) {
           effects.push({ type: 'send_json', payload: { type: 'end_of_speech' } });
@@ -611,10 +775,11 @@ export function transition(state, event, deps = {}) {
             ...state,
             hidden: true,
             phase: nextPhase,
+            pttHeld: false,
+            pttActivityEpoch: null,
             micToken: state.micToken + 1,
             micPending: false,
             micActive: false,
-            pttActivityEpoch: null,
           },
           effects,
         };
@@ -622,21 +787,17 @@ export function transition(state, event, deps = {}) {
 
       // Returned to foreground.
       if (state.handsfree && (state.phase === PHASE.READY || state.phase === PHASE.AI_SPEAKING)) {
-        const nextMicToken = state.micToken + 1;
+        const effects = [];
+        const mic = ensureHandsfreeMic(state, effects);
         const nextPhase = state.phase === PHASE.READY ? PHASE.RECORDING : PHASE.AI_SPEAKING;
         return {
           state: {
             ...state,
             hidden: false,
             phase: nextPhase,
-            micToken: nextMicToken,
-            micPending: true,
-            micActive: false,
+            ...mic,
           },
-          effects: [
-            { type: 'acquire_mic', micToken: nextMicToken },
-            { type: 'acquire_wake_lock' },
-          ],
+          effects,
         };
       }
 
@@ -661,6 +822,7 @@ export function transition(state, event, deps = {}) {
           phase: PHASE.CONNECTING,
           connectionId: nextConnId,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
@@ -698,6 +860,7 @@ export function transition(state, event, deps = {}) {
           phase: PHASE.CONNECTING,
           connectionId: nextConnId,
           sessionEpoch: state.sessionEpoch + 1,
+          pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
           micPending: false,
@@ -729,17 +892,21 @@ export function transition(state, event, deps = {}) {
       }
 
       // Disallow sending text while actively holding PTT mic.
-      if (!state.handsfree && state.phase === PHASE.RECORDING) {
+      if (!state.handsfree && (state.pttHeld || state.phase === PHASE.RECORDING)) {
         return { state, effects: [] };
       }
 
+      const effects = [
+        { type: 'send_json', payload: { type: 'text', text } },
+        { type: 'add_user_bubble', text },
+        { type: 'clear_text_input' },
+      ];
+      if (state.handsfree && !state.hidden) {
+        effects.push({ type: 'acquire_wake_lock' });
+      }
       return {
         state: { ...state, phase: PHASE.AI_SPEAKING },
-        effects: [
-          { type: 'send_json', payload: { type: 'text', text } },
-          { type: 'add_user_bubble', text },
-          { type: 'clear_text_input' },
-        ],
+        effects,
       };
     }
 

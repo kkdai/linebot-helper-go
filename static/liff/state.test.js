@@ -293,15 +293,16 @@ test('SERVER_ERROR fatal=false vs fatal=true', () => {
   assert.ok(hasEffect(rNonFatal.effects, 'reset_turn_bubbles'));
   assert.ok(hasEffect(rNonFatal.effects, 'show_error', (e) => e.message === 'temporary issue'));
 
-  // Fatal error stops mic, releases wake lock, waits for close -> bounded reconnect
+  // Fatal error stops mic, releases wake lock, closes WS, and enters FAILED directly (no auto-reconnect)
   const rFatal = step(rNonFatal.state, {
     type: 'SERVER_ERROR',
     connectionId,
     message: 'fatal upstream',
     fatal: true,
   });
-  assert.equal(rFatal.state.phase, PHASE.RESETTING);
+  assert.equal(rFatal.state.phase, PHASE.FAILED);
   assert.ok(hasEffect(rFatal.effects, 'release_wake_lock'));
+  assert.ok(hasEffect(rFatal.effects, 'close_ws', (e) => e.connectionId === connectionId));
   assert.ok(hasEffect(rFatal.effects, 'show_error', (e) => e.message === 'fatal upstream'));
 });
 
@@ -459,4 +460,344 @@ test('SEND_TEXT allowed in READY and handsfree RECORDING, rejected when disconne
   const rHfText = step(recHf, { type: 'SEND_TEXT', text: 'handsfree text' });
   assert.equal(rHfText.state.phase, PHASE.AI_SPEAKING);
   assert.ok(hasEffect(rHfText.effects, 'send_json', (e) => e.payload.type === 'text'));
+});
+
+test('PTT holding while receiving SERVER_AUDIO keeps activity open and PTT_END releases mic + sends end_of_speech', () => {
+  const { state: readyState, connectionId } = connectToReady();
+  let r = step(readyState, { type: 'PTT_START' });
+  r = step(r.state, { type: 'MIC_ACQUIRED', micToken: r.state.micToken });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(r.state.micActive, true);
+
+  // Server sends audio & text while user is still holding PTT
+  r = step(r.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(8) });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.ok(hasEffect(r.effects, 'play_audio'));
+
+  r = step(r.state, { type: 'SERVER_TEXT_CHUNK', connectionId, text: '嗯' });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.ok(hasEffect(r.effects, 'append_ai_text'));
+
+  // Releasing PTT MUST release mic and send end_of_speech
+  const rEnd = step(r.state, { type: 'PTT_END' });
+  assert.equal(rEnd.state.phase, PHASE.AI_SPEAKING);
+  assert.equal(rEnd.state.micActive, false);
+  assert.ok(hasEffect(rEnd.effects, 'release_mic'));
+  assert.ok(hasEffect(rEnd.effects, 'send_json', (e) => e.payload.type === 'end_of_speech'));
+});
+
+test('PTT holding while receiving SERVER_TURN_COMPLETE or SERVER_INTERRUPTED still closes activity on PTT_END', () => {
+  const { state: readyState, connectionId } = connectToReady();
+  let r = step(readyState, { type: 'PTT_START' });
+  r = step(r.state, { type: 'MIC_ACQUIRED', micToken: r.state.micToken });
+
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(r.state.micActive, true);
+
+  r = step(r.state, { type: 'SERVER_INTERRUPTED', connectionId });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(r.state.micActive, true);
+
+  const rEnd = step(r.state, { type: 'PTT_END' });
+  assert.equal(rEnd.state.phase, PHASE.AI_SPEAKING);
+  assert.equal(rEnd.state.micActive, false);
+  assert.ok(hasEffect(rEnd.effects, 'release_mic'));
+  assert.ok(hasEffect(rEnd.effects, 'send_json', (e) => e.payload.type === 'end_of_speech'));
+});
+
+test('fatal error enters FAILED immediately and ignores subsequent WS_CLOSE (no infinite reconnect loop)', () => {
+  const { state: readyState, connectionId } = connectToReady(createInitialState({ handsfree: true }), 1000);
+  let r = step(readyState, { type: 'MIC_ACQUIRED', micToken: readyState.micToken });
+
+  // Server sends fatal:true error
+  r = step(r.state, {
+    type: 'SERVER_ERROR',
+    connectionId,
+    message: 'upstream exhausted',
+    fatal: true,
+    now: 40000,
+  });
+  assert.equal(r.state.phase, PHASE.FAILED);
+  assert.ok(hasEffect(r.effects, 'cancel_reconnect_timer'));
+  assert.ok(hasEffect(r.effects, 'cancel_stability_timer'));
+  assert.ok(hasEffect(r.effects, 'release_mic'));
+  assert.ok(hasEffect(r.effects, 'release_wake_lock'));
+  assert.ok(hasEffect(r.effects, 'close_ws', (e) => e.connectionId === connectionId));
+  assert.equal(hasEffect(r.effects, 'schedule_reconnect'), false);
+
+  // Server closes socket right after -> must be ignored, stay FAILED, no reconnect!
+  const rClose = step(r.state, { type: 'WS_CLOSE', connectionId, now: 40050 });
+  assert.equal(rClose.state.phase, PHASE.FAILED);
+  assert.equal(hasEffect(rClose.effects, 'schedule_reconnect'), false);
+
+  // Only manual reconnect resumes connecting
+  const rManual = step(rClose.state, { type: 'MANUAL_RECONNECT', now: 41000 });
+  assert.equal(rManual.state.phase, PHASE.CONNECTING);
+  assert.equal(rManual.state.reconnectAttempt, 0);
+  assert.ok(hasEffect(rManual.effects, 'open_ws'));
+});
+
+test('session_reset resets 30s stability timer so repeated resets never zero reconnectAttempt', () => {
+  // Start with 3 prior failures
+  let r = step(createInitialState(), { type: 'CONNECT', now: 1000 });
+  for (let i = 0; i < 3; i++) {
+    r = step(r.state, { type: 'WS_CLOSE', connectionId: r.state.connectionId, now: 1050 + i * 100 });
+    r = step(r.state, { type: 'RECONNECT_TIMER', now: 2000 + i * 1000 });
+  }
+  assert.equal(r.state.reconnectAttempt, 3);
+
+  const connId = r.state.connectionId;
+  r = step(r.state, { type: 'WS_OPEN', connectionId: connId, now: 5000 });
+  r = step(r.state, { type: 'SERVER_READY', connectionId: connId, now: 5100 });
+  assert.equal(r.state.connectedAt, 5100);
+
+  // At t=25000 (before 30s), server sends session_reset -> must cancel stability timer and clear connectedAt
+  r = step(r.state, { type: 'SERVER_SESSION_RESET', connectionId: connId, reason: 'upstream_failure', now: 25000 });
+  assert.equal(r.state.connectedAt, null);
+  assert.ok(hasEffect(r.effects, 'cancel_stability_timer'));
+
+  // At t=26000, server sends ready again -> fresh connectedAt = 26000 and fresh stability timer
+  r = step(r.state, { type: 'SERVER_READY', connectionId: connId, now: 26000 });
+  assert.equal(r.state.connectedAt, 26000);
+  assert.ok(hasEffect(r.effects, 'schedule_stability_reset', (e) => e.delayMs === STABILITY_RESET_MS));
+
+  // At t=40000 (35s since first ready, but only 14s since post-reset ready), WS closes -> NOT stable!
+  const rClose = step(r.state, { type: 'WS_CLOSE', connectionId: connId, now: 40000 });
+  assert.equal(rClose.state.reconnectAttempt, 4);
+  assert.equal(getEffect(rClose.effects, 'schedule_reconnect').delayMs, 8000);
+});
+
+test('handsfree non-fatal error keeps listening by re-acquiring mic and SERVER_TURN_COMPLETE ensures mic is acquired', () => {
+  const { state: recState, connectionId } = connectToReady(createInitialState({ handsfree: true }));
+  let r = step(recState, { type: 'MIC_ACQUIRED', micToken: recState.micToken });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+
+  // Non-fatal error in handsfree: releases old mic and re-acquires so UI & mic stay in sync
+  r = step(r.state, {
+    type: 'SERVER_ERROR',
+    connectionId,
+    message: 'transient warning',
+    fatal: false,
+    now: 3000,
+  });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.ok(hasEffect(r.effects, 'show_error', (e) => e.message === 'transient warning'));
+  assert.ok(hasEffect(r.effects, 'acquire_mic', (e) => e.micToken === r.state.micToken));
+  assert.ok(hasEffect(r.effects, 'acquire_wake_lock'));
+  assert.equal(r.state.micPending, true);
+
+  // Even if handsfree somehow enters AI_SPEAKING without mic (e.g. after visibility hide/show race),
+  // SERVER_TURN_COMPLETE entering RECORDING must ensure acquire_mic is emitted.
+  const withoutMic = {
+    ...r.state,
+    phase: PHASE.AI_SPEAKING,
+    micPending: false,
+    micActive: false,
+  };
+  const rDone = step(withoutMic, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  assert.equal(rDone.state.phase, PHASE.RECORDING);
+  assert.ok(hasEffect(rDone.effects, 'acquire_mic', (e) => e.micToken === rDone.state.micToken));
+  assert.ok(hasEffect(rDone.effects, 'acquire_wake_lock'));
+});
+
+test('wake lock is released on session_reset, hidden ready, and non-fatal error when leaving handsfree recording', () => {
+  const { state: recState, connectionId } = connectToReady(createInitialState({ handsfree: true }));
+  let r = step(recState, { type: 'MIC_ACQUIRED', micToken: recState.micToken });
+
+  // session_reset -> RESETTING must release wake lock
+  const rReset = step(r.state, { type: 'SERVER_SESSION_RESET', connectionId, reason: 'goaway' });
+  assert.equal(rReset.state.phase, PHASE.RESETTING);
+  assert.ok(hasEffect(rReset.effects, 'release_wake_lock'));
+
+  // If page is hidden when SERVER_READY arrives in handsfree -> READY must release wake lock
+  const hiddenResetting = { ...rReset.state, hidden: true };
+  const rHiddenReady = step(hiddenResetting, { type: 'SERVER_READY', connectionId, now: 5000 });
+  assert.equal(rHiddenReady.state.phase, PHASE.READY);
+  assert.ok(hasEffect(rHiddenReady.effects, 'release_wake_lock'));
+
+  // Non-fatal error while handsfree & hidden -> READY must release wake lock
+  const rHiddenErr = step(rHiddenReady.state, {
+    type: 'SERVER_ERROR',
+    connectionId,
+    message: 'warn',
+    fatal: false,
+  });
+  assert.equal(rHiddenErr.state.phase, PHASE.READY);
+  assert.ok(hasEffect(rHiddenErr.effects, 'release_wake_lock'));
+});
+
+test('fuzz: 300 fixed seeds preserve mic, streaming, fatal, wake lock, and end_of_speech invariants', () => {
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  for (let seed = 1; seed <= 300; seed++) {
+    const rand = mulberry32(seed);
+    let now = 1000;
+    let state = createInitialState({ handsfree: rand() < 0.5 });
+
+    // Simulated runtime resource model
+    let heldMicTokens = new Set();
+    let pendingMicTokens = [];
+    let wakeLockHeld = false;
+    let reconnectScheduled = false;
+    let openPttEpoch = null;
+
+    for (let stepIdx = 0; stepIdx < 120; stepIdx++) {
+      now += Math.floor(rand() * 12000);
+
+      // Build candidate event pool
+      const roll = rand();
+      let event;
+      if (roll < 0.07) {
+        event = { type: 'CONNECT', now };
+      } else if (roll < 0.14) {
+        event = { type: 'WS_OPEN', connectionId: state.connectionId, now };
+      } else if (roll < 0.22) {
+        event = { type: 'SERVER_READY', connectionId: state.connectionId, now };
+      } else if (roll < 0.30) {
+        event = { type: 'PTT_START', now };
+      } else if (roll < 0.38) {
+        event = { type: 'PTT_END', now };
+      } else if (roll < 0.46 && pendingMicTokens.length > 0) {
+        const idx = Math.floor(rand() * pendingMicTokens.length);
+        const tok = pendingMicTokens.splice(idx, 1)[0];
+        if (rand() < 0.85) {
+          heldMicTokens.add(tok);
+          event = { type: 'MIC_ACQUIRED', micToken: tok, now };
+        } else {
+          event = { type: 'MIC_ERROR', micToken: tok, error: { name: 'NotAllowedError', message: 'denied' }, now };
+        }
+      } else if (roll < 0.52) {
+        event = { type: 'SERVER_AUDIO', connectionId: state.connectionId, data: new ArrayBuffer(4), now };
+      } else if (roll < 0.57) {
+        event = { type: 'SERVER_TEXT_CHUNK', connectionId: state.connectionId, text: 'hi', now };
+      } else if (roll < 0.62) {
+        event = { type: 'SERVER_TURN_COMPLETE', connectionId: state.connectionId, now };
+      } else if (roll < 0.66) {
+        event = { type: 'SERVER_INTERRUPTED', connectionId: state.connectionId, now };
+      } else if (roll < 0.72) {
+        event = { type: 'SERVER_SESSION_RESET', connectionId: state.connectionId, reason: rand() < 0.5 ? 'goaway' : 'upstream_failure', now };
+      } else if (roll < 0.77) {
+        event = { type: 'SERVER_ERROR', connectionId: state.connectionId, message: 'err', fatal: rand() < 0.35, now };
+      } else if (roll < 0.82) {
+        event = { type: 'WS_CLOSE', connectionId: state.connectionId, now };
+      } else if (roll < 0.86) {
+        event = { type: 'RECONNECT_TIMER', now };
+      } else if (roll < 0.89) {
+        event = { type: 'MANUAL_RECONNECT', now };
+      } else if (roll < 0.92) {
+        event = { type: 'OFFLINE', now };
+      } else if (roll < 0.95) {
+        event = { type: 'ONLINE', now };
+      } else if (roll < 0.97) {
+        event = { type: 'VISIBILITY_CHANGE', hidden: !state.hidden, now };
+      } else if (roll < 0.985) {
+        event = { type: 'TOGGLE_HANDSFREE', now };
+      } else {
+        event = { type: 'TOGGLE_VAD', now };
+      }
+
+      const prevEpoch = state.sessionEpoch;
+      const res = transition(state, event, { rng: rand });
+      state = res.state;
+
+      if (state.sessionEpoch !== prevEpoch) {
+        openPttEpoch = null;
+      }
+
+      for (const eff of res.effects) {
+        if (eff.type === 'acquire_mic') {
+          pendingMicTokens.push(eff.micToken);
+        } else if (eff.type === 'release_mic') {
+          if (typeof eff.micToken === 'number') {
+            heldMicTokens.delete(eff.micToken);
+            pendingMicTokens = pendingMicTokens.filter((t) => t !== eff.micToken);
+          } else {
+            heldMicTokens.clear();
+            pendingMicTokens = [];
+          }
+        } else if (eff.type === 'acquire_wake_lock') {
+          wakeLockHeld = true;
+        } else if (eff.type === 'release_wake_lock') {
+          wakeLockHeld = false;
+        } else if (eff.type === 'schedule_reconnect') {
+          reconnectScheduled = true;
+        } else if (eff.type === 'cancel_reconnect_timer' || eff.type === 'open_ws') {
+          reconnectScheduled = false;
+        } else if (eff.type === 'send_json') {
+          if (eff.payload.type === 'start_of_speech') {
+            openPttEpoch = state.sessionEpoch;
+          } else if (eff.payload.type === 'end_of_speech') {
+            assert.equal(
+              openPttEpoch,
+              state.sessionEpoch,
+              `seed=${seed} step=${stepIdx}: orphan end_of_speech emitted`
+            );
+            openPttEpoch = null;
+          }
+        }
+      }
+
+      // Invariant 1: Mic only held in allowed phases
+      const micAllowedPhase =
+        state.phase === PHASE.RECORDING ||
+        (state.handsfree && state.phase === PHASE.AI_SPEAKING && !state.hidden);
+      if (state.micActive || state.micPending || heldMicTokens.size > 0) {
+        assert.ok(
+          micAllowedPhase,
+          `seed=${seed} step=${stepIdx}: mic held in disallowed phase=${state.phase} handsfree=${state.handsfree} hidden=${state.hidden}`
+        );
+      }
+      if (state.phase === PHASE.RECORDING) {
+        assert.ok(
+          state.micActive || state.micPending,
+          `seed=${seed} step=${stepIdx}: in RECORDING without active or pending mic`
+        );
+      }
+
+      // Invariant 2: Never two active mic tokens at once
+      assert.ok(
+        heldMicTokens.size <= 1,
+        `seed=${seed} step=${stepIdx}: multiple mic tokens held simultaneously (${heldMicTokens.size})`
+      );
+
+      // Invariant 3: Never stream before ready or outside live phases
+      if (
+        state.phase === PHASE.IDLE ||
+        state.phase === PHASE.CONNECTING ||
+        state.phase === PHASE.READY ||
+        state.phase === PHASE.RESETTING ||
+        state.phase === PHASE.OFFLINE ||
+        state.phase === PHASE.FAILED
+      ) {
+        assert.equal(
+          canStreamAudio(state),
+          false,
+          `seed=${seed} step=${stepIdx}: canStreamAudio true in phase=${state.phase}`
+        );
+      }
+
+      // Invariant 4: Fatal error always exits to FAILED without scheduled reconnect
+      if (event.type === 'SERVER_ERROR' && event.fatal && event.connectionId === state.connectionId - 1) {
+        assert.equal(state.phase, PHASE.FAILED, `seed=${seed} step=${stepIdx}: fatal error did not enter FAILED`);
+        assert.equal(reconnectScheduled, false, `seed=${seed} step=${stepIdx}: reconnect scheduled after fatal`);
+      }
+
+      // Invariant 5: Wake lock only held in handsfree live phase
+      if (wakeLockHeld) {
+        assert.ok(
+          state.handsfree && !state.hidden && (state.phase === PHASE.RECORDING || state.phase === PHASE.AI_SPEAKING),
+          `seed=${seed} step=${stepIdx}: wake lock held outside handsfree live phase (phase=${state.phase}, handsfree=${state.handsfree}, hidden=${state.hidden})`
+        );
+      }
+    }
+  }
 });
