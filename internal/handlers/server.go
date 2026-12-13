@@ -50,6 +50,7 @@ type Server struct {
 	summaryStore         map[string]textEntry
 	audioStore           map[string]binaryEntry
 	voiceResumeHandles   map[string]resumeEntry
+	liffErrorLimiter     *ipRateLimiter
 }
 
 // NewServer creates and initializes a new Server.
@@ -82,6 +83,7 @@ func NewServer(
 		summaryStore:         make(map[string]textEntry),
 		audioStore:           make(map[string]binaryEntry),
 		voiceResumeHandles:   make(map[string]resumeEntry),
+		liffErrorLimiter:     newIPRateLimiter(liffClientErrorRateLimit, liffClientErrorRateWindow, liffClientErrorMaxTrackedIPs),
 	}
 	if cfg != nil && !cfg.VoiceAllowUnauthenticated && len(configuredVoiceOrigins(cfg)) == 0 {
 		slog.Warn("Voice WS has no configured allowed origins (VOICE_ALLOWED_ORIGINS, APP_BASE_URL, or WEBHOOK_DOMAIN); browser upgrades will fail closed")
@@ -102,6 +104,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /liff/{$}", s.handleServeLIFF)
 	mux.HandleFunc("GET /liff", s.handleServeLIFF)
+	mux.HandleFunc("POST /liff/client-error", s.handleLiffClientError)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir(s.StaticDir))))
 
 	mux.HandleFunc("GET /ws/voice/{session_id}", s.handleVoiceWS)
