@@ -5,14 +5,14 @@ import {
   canStreamAudio,
   micConstraints,
   transition,
-} from './state.js?v=9';
+} from './state.js?v=10';
 import {
   reportBootError,
   runBoot,
   tokenNeedsRefresh,
   readLastReloginAtMs,
   executeAuthRecovery,
-} from './boot.js?v=9';
+} from './boot.js?v=10';
 
 // ── State & runtime handles ───────────────────────────────────────────────
 let state = createInitialState({
@@ -28,6 +28,7 @@ let userLng = null;
 let reconnectTimer = null;
 let stabilityTimer = null;
 let speakingWatchdogTimer = null;
+let echoTailTimer = null;
 let errorToastTimer = null;
 
 let currentAiBubble = null;
@@ -78,7 +79,7 @@ class AudioStreamer {
     this.audioContext = ctx;
 
     await ctx.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js?v=9'
+      '/static/liff/audio-processors/capture.worklet.js?v=10'
     );
     if (this.stopped) {
       this.stop();
@@ -207,7 +208,7 @@ class AudioPlayer {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx({ sampleRate: 24000 });
         await ctx.audioWorklet.addModule(
-          '/static/liff/audio-processors/playback.worklet.js?v=9'
+          '/static/liff/audio-processors/playback.worklet.js?v=10'
         );
         const node = new AudioWorkletNode(ctx, 'pcm-processor');
         node.port.onmessage = (evt) => {
@@ -413,6 +414,20 @@ function runEffect(effect) {
     case 'cancel_speaking_watchdog':
       clearSpeakingWatchdogTimer();
       break;
+    case 'schedule_echo_tail':
+      clearEchoTailTimer();
+      echoTailTimer = setTimeout(() => {
+        echoTailTimer = null;
+        dispatch({
+          type: 'ECHO_TAIL_DONE',
+          turnId: effect.turnId,
+          connectionId: effect.connectionId,
+        });
+      }, effect.delayMs);
+      break;
+    case 'cancel_echo_tail_timer':
+      clearEchoTailTimer();
+      break;
     case 'start_user_bubble':
       currentUserBubble = addBubble('user', effect.text);
       break;
@@ -475,6 +490,13 @@ function clearSpeakingWatchdogTimer() {
   if (speakingWatchdogTimer !== null) {
     clearTimeout(speakingWatchdogTimer);
     speakingWatchdogTimer = null;
+  }
+}
+
+function clearEchoTailTimer() {
+  if (echoTailTimer !== null) {
+    clearTimeout(echoTailTimer);
+    echoTailTimer = null;
   }
 }
 

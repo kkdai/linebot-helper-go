@@ -17,6 +17,7 @@ export const BACKOFF_BASE_MS = 1000;
 export const BACKOFF_CAP_MS = 15000;
 export const STABILITY_RESET_MS = 30000;
 export const SPEAKING_WATCHDOG_GRACE_MS = 1500;
+export const ECHO_TAIL_MS = 300;
 export const RELOGIN_COOLDOWN_MS = 60000;
 export const AUTH_EXPIRED_MESSAGE = '登入已過期，請關閉後重新開啟';
 
@@ -48,6 +49,7 @@ export function createInitialState(overrides = {}) {
     audioPlaying: false,
     turnCompletePending: false,
     aiTurnCompleted: false,
+    echoTailActive: false,
     pttHeld: false,
     pttActivityEpoch: null,
     micToken: 0,
@@ -83,13 +85,16 @@ export function micConstraints(handsfree) {
  * Whether captured mic PCM frames are legal to stream right now.
  * Never legal before `ready`, during `resetting`/`connecting`/`offline`/`failed`,
  * or before mic acquisition completes.
- * In handsfree mode, remains legal during `ai-speaking` to support barge-in.
+ * Uses half-duplex in handsfree mode: mic stays open during `ai-speaking`, but
+ * PCM upload is muted while AI speaks and during the post-playback echo tail
+ * (`ECHO_TAIL_MS`), so speaker echo on mobile WebViews does not false-trigger
+ * Gemini VAD and interrupt the AI.
  */
 export function canStreamAudio(state) {
   if (!state.micActive) return false;
-  if (state.phase === PHASE.RECORDING) return true;
-  if (state.handsfree && state.phase === PHASE.AI_SPEAKING && !state.hidden) return true;
-  return false;
+  if (state.phase !== PHASE.RECORDING) return false;
+  if (state.handsfree && state.echoTailActive) return false;
+  return true;
 }
 
 function isLiveSessionPhase(phase) {
@@ -133,8 +138,10 @@ function ensureHandsfreeMic(state, effects) {
 
 /**
  * Transition out of AI_SPEAKING back to READY (PTT) or RECORDING (handsfree).
+ * When applyEchoTail is true in handsfree mode, keeps mic upload muted for ECHO_TAIL_MS
+ * until ECHO_TAIL_DONE fires so speaker reverb does not false-trigger VAD.
  */
-function exitAiSpeaking(state, effects) {
+function exitAiSpeaking(state, effects, { applyEchoTail = false } = {}) {
   effects.push({ type: 'cancel_speaking_watchdog' });
   const base = {
     ...state,
@@ -143,10 +150,21 @@ function exitAiSpeaking(state, effects) {
   };
   if (state.handsfree && !state.hidden) {
     const mic = ensureHandsfreeMic(base, effects);
-    return { ...base, phase: PHASE.RECORDING, ...mic };
+    if (applyEchoTail) {
+      effects.push({
+        type: 'schedule_echo_tail',
+        turnId: base.turnId,
+        connectionId: base.connectionId,
+        delayMs: ECHO_TAIL_MS,
+      });
+      return { ...base, phase: PHASE.RECORDING, echoTailActive: true, ...mic };
+    }
+    effects.push({ type: 'cancel_echo_tail_timer' });
+    return { ...base, phase: PHASE.RECORDING, echoTailActive: false, ...mic };
   }
+  effects.push({ type: 'cancel_echo_tail_timer' });
   effects.push({ type: 'release_wake_lock' });
-  return { ...base, phase: PHASE.READY };
+  return { ...base, phase: PHASE.READY, echoTailActive: false };
 }
 
 /**
@@ -182,6 +200,7 @@ export function transition(state, event, deps = {}) {
         audioPlaying: false,
         turnCompletePending: false,
         aiTurnCompleted: false,
+        echoTailActive: false,
         pttHeld: false,
         pttActivityEpoch: null,
         micToken: state.micToken + 1,
@@ -295,10 +314,33 @@ export function transition(state, event, deps = {}) {
     }
 
     case 'PTT_START': {
-      if (state.handsfree) return { state, effects: [] };
-
-      // Tapping mic while AI is speaking interrupts playback and returns to READY.
+      // Tapping mic while AI is speaking interrupts playback in BOTH PTT and handsfree.
+      // In handsfree, resumes recording immediately without an echo tail because the user
+      // intentionally tapped to speak.
       if (state.phase === PHASE.AI_SPEAKING) {
+        const effects = [
+          { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
+          { type: 'interrupt_playback' },
+          { type: 'reset_turn_bubbles' },
+          { type: 'send_json', payload: { type: 'interrupt' } },
+        ];
+        if (state.handsfree && !state.hidden) {
+          const mic = ensureHandsfreeMic(state, effects);
+          return {
+            state: {
+              ...state,
+              phase: PHASE.RECORDING,
+              turnId: state.turnId + 1,
+              audioPlaying: false,
+              turnCompletePending: false,
+              aiTurnCompleted: false,
+              echoTailActive: false,
+              ...mic,
+            },
+            effects,
+          };
+        }
         return {
           state: {
             ...state,
@@ -307,15 +349,13 @@ export function transition(state, event, deps = {}) {
             audioPlaying: false,
             turnCompletePending: false,
             aiTurnCompleted: false,
+            echoTailActive: false,
           },
-          effects: [
-            { type: 'cancel_speaking_watchdog' },
-            { type: 'interrupt_playback' },
-            { type: 'reset_turn_bubbles' },
-            { type: 'send_json', payload: { type: 'interrupt' } },
-          ],
+          effects,
         };
       }
+
+      if (state.handsfree) return { state, effects: [] };
 
       if (state.phase !== PHASE.READY) return { state, effects: [] };
 
@@ -363,6 +403,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -453,6 +494,9 @@ export function transition(state, event, deps = {}) {
       if (state.turnCompletePending) {
         effects.push({ type: 'cancel_speaking_watchdog' });
       }
+      if (state.echoTailActive) {
+        effects.push({ type: 'cancel_echo_tail_timer' });
+      }
       effects.push({ type: 'play_audio', data: event.data });
       if (state.handsfree && !state.hidden) {
         effects.push({ type: 'acquire_wake_lock' });
@@ -466,6 +510,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: true,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
         },
         effects,
       };
@@ -518,7 +563,8 @@ export function transition(state, event, deps = {}) {
 
       const next = exitAiSpeaking(
         { ...state, turnId: state.turnId + 1, aiTurnCompleted: false },
-        effects
+        effects,
+        { applyEchoTail: true }
       );
       return { state: next, effects };
     }
@@ -554,7 +600,9 @@ export function transition(state, event, deps = {}) {
         };
       }
 
-      const next = exitAiSpeaking({ ...state, aiTurnCompleted: true }, effects);
+      const next = exitAiSpeaking({ ...state, aiTurnCompleted: true }, effects, {
+        applyEchoTail: state.phase === PHASE.AI_SPEAKING,
+      });
       return { state: next, effects };
     }
 
@@ -570,7 +618,7 @@ export function transition(state, event, deps = {}) {
       }
       if (state.turnCompletePending) {
         const effects = [];
-        const next = exitAiSpeaking(state, effects);
+        const next = exitAiSpeaking(state, effects, { applyEchoTail: true });
         return { state: next, effects };
       }
       // Audio drained between server chunks before turn_complete arrived.
@@ -588,8 +636,26 @@ export function transition(state, event, deps = {}) {
         return { state, effects: [] };
       }
       const effects = [];
-      const next = exitAiSpeaking({ ...state, aiTurnCompleted: true }, effects);
+      const next = exitAiSpeaking({ ...state, aiTurnCompleted: true }, effects, {
+        applyEchoTail: true,
+      });
       return { state: next, effects };
+    }
+
+    case 'ECHO_TAIL_DONE': {
+      if (typeof event.connectionId === 'number' && event.connectionId !== state.connectionId) {
+        return { state, effects: [] };
+      }
+      if (typeof event.turnId === 'number' && event.turnId !== state.turnId) {
+        return { state, effects: [] };
+      }
+      if (!state.echoTailActive) {
+        return { state, effects: [] };
+      }
+      return {
+        state: { ...state, echoTailActive: false },
+        effects: [],
+      };
     }
 
     case 'SERVER_SESSION_RESET': {
@@ -605,6 +671,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -615,6 +682,7 @@ export function transition(state, event, deps = {}) {
         effects: [
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -637,6 +705,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -648,6 +717,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -691,6 +761,7 @@ export function transition(state, event, deps = {}) {
       const effects = [
         { type: 'cancel_stability_timer' },
         { type: 'cancel_speaking_watchdog' },
+        { type: 'cancel_echo_tail_timer' },
         { type: 'show_error', message: event.message || '語音服務發生錯誤' },
         { type: 'release_mic' },
         { type: 'interrupt_playback' },
@@ -731,6 +802,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -754,6 +826,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -765,6 +838,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -786,6 +860,7 @@ export function transition(state, event, deps = {}) {
         { type: 'release_wake_lock' },
         { type: 'cancel_stability_timer' },
         { type: 'cancel_speaking_watchdog' },
+        { type: 'cancel_echo_tail_timer' },
       ];
 
       const cleaned = {
@@ -796,6 +871,7 @@ export function transition(state, event, deps = {}) {
         audioPlaying: false,
         turnCompletePending: false,
         aiTurnCompleted: false,
+        echoTailActive: false,
         pttHeld: false,
         pttActivityEpoch: null,
         micToken: state.micToken + 1,
@@ -875,6 +951,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -887,6 +964,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -910,6 +988,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -921,6 +1000,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -959,7 +1039,11 @@ export function transition(state, event, deps = {}) {
       if (hidden === state.hidden) return { state, effects: [] };
 
       if (hidden) {
-        const effects = [{ type: 'release_mic' }, { type: 'release_wake_lock' }];
+        const effects = [
+          { type: 'cancel_echo_tail_timer' },
+          { type: 'release_mic' },
+          { type: 'release_wake_lock' },
+        ];
         if (
           !state.handsfree &&
           (state.pttHeld || state.phase === PHASE.RECORDING) &&
@@ -973,6 +1057,7 @@ export function transition(state, event, deps = {}) {
             ...state,
             hidden: true,
             phase: nextPhase,
+            echoTailActive: false,
             pttHeld: false,
             pttActivityEpoch: null,
             micToken: state.micToken + 1,
@@ -1024,6 +1109,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -1035,6 +1121,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -1067,6 +1154,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
           pttHeld: false,
           pttActivityEpoch: null,
           micToken: state.micToken + 1,
@@ -1078,6 +1166,7 @@ export function transition(state, event, deps = {}) {
           { type: 'cancel_reconnect_timer' },
           { type: 'cancel_stability_timer' },
           { type: 'cancel_speaking_watchdog' },
+          { type: 'cancel_echo_tail_timer' },
           { type: 'release_mic' },
           { type: 'interrupt_playback' },
           { type: 'reset_turn_bubbles' },
@@ -1106,6 +1195,7 @@ export function transition(state, event, deps = {}) {
 
       const effects = [
         { type: 'cancel_speaking_watchdog' },
+        { type: 'cancel_echo_tail_timer' },
         { type: 'clear_ai_bubble' },
         { type: 'send_json', payload: { type: 'text', text } },
         { type: 'add_user_bubble', text },
@@ -1122,6 +1212,7 @@ export function transition(state, event, deps = {}) {
           audioPlaying: false,
           turnCompletePending: false,
           aiTurnCompleted: false,
+          echoTailActive: false,
         },
         effects,
       };
