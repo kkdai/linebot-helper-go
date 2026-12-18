@@ -1,5 +1,7 @@
 # Voice WebSocket protocol v2 (`GET /ws/voice/{session_id}` upgrade)
 
+`{session_id}` is a client-generated random opaque ID (e.g., UUID or 16 random bytes as hex) reused across reconnects within one page load for log correlation. It MUST NOT contain the LINE user ID, because HTTP/Cloud Run request logs record the full request URL.
+
 Compatible with today's message names; additions are marked NEW. All text frames are JSON `{"type": ...}`.
 
 ## Browser -> server

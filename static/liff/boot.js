@@ -214,6 +214,27 @@ export function executeAuthRecovery({
 }
 
 /**
+ * Generate a random opaque session ID for the WebSocket URL path (/ws/voice/{session_id}).
+ * Prefers crypto.randomUUID(), falling back to 16 random bytes (32 lowercase hex chars)
+ * from crypto.getRandomValues(). Never uses Math.random() and never embeds LINE user IDs.
+ */
+export function newVoiceSessionId(cryptoObj = globalThis.crypto) {
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID().toLowerCase();
+  }
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16);
+    cryptoObj.getRandomValues(bytes);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+  throw new Error('Secure crypto RNG unavailable');
+}
+
+/**
  * Wrap a promise with a timeout that rejects with a TimeoutError after timeoutMs.
  */
 export function withTimeout(promise, timeoutMs, label, timers = {}) {

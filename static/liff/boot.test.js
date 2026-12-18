@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   BOOT_STATUS,
@@ -15,6 +16,7 @@ import {
   tokenNeedsRefresh,
   decideAuthRecovery,
   executeAuthRecovery,
+  newVoiceSessionId,
   runBoot,
 } from './boot.js';
 
@@ -447,4 +449,50 @@ test('executeAuthRecovery in external browser (isInClient=false) calls logout + 
   assert.equal(r2, 'fail');
   assert.equal(calls.length, 2);
   assert.deepEqual(failedMessages, [AUTH_EXPIRED_MESSAGE]);
+});
+
+test('newVoiceSessionId generates unique random IDs matching [0-9a-f-]+ and never LINE user ID format', () => {
+  const seen = new Set();
+  for (let i = 0; i < 20; i++) {
+    const id = newVoiceSessionId();
+    assert.equal(typeof id, 'string');
+    assert.match(id, /^[0-9a-f-]+$/);
+    assert.ok(id.length >= 32, `expected length >= 32, got ${id.length}`);
+    assert.doesNotMatch(id, /^U[0-9a-f]{32}$/);
+    assert.equal(seen.has(id), false, `duplicate session id: ${id}`);
+    seen.add(id);
+  }
+});
+
+test('newVoiceSessionId falls back to crypto.getRandomValues when randomUUID is absent', () => {
+  let calledWithLen = 0;
+  const fakeCrypto = {
+    getRandomValues(buf) {
+      calledWithLen = buf.length;
+      for (let i = 0; i < buf.length; i++) {
+        buf[i] = i;
+      }
+      return buf;
+    },
+  };
+  const id = newVoiceSessionId(fakeCrypto);
+  assert.equal(calledWithLen, 16);
+  assert.equal(id, '000102030405060708090a0b0c0d0e0f');
+  assert.match(id, /^[0-9a-f-]+$/);
+  assert.doesNotMatch(id, /^U[0-9a-f]{32}$/);
+});
+
+test('static guardrail: voice.js WebSocket /ws/voice/ URL must not contain userId', () => {
+  const voiceSrc = readFileSync(new URL('./voice.js', import.meta.url), 'utf8');
+  const wsLines = voiceSrc
+    .split(/\r?\n/)
+    .filter((line) => line.includes('/ws/voice/'));
+  assert.ok(wsLines.length > 0, 'expected voice.js to construct a /ws/voice/ URL');
+  for (const line of wsLines) {
+    assert.doesNotMatch(
+      line,
+      /user[_-]?id/i,
+      `WebSocket URL must not include userId (leaks into request logs): ${line.trim()}`
+    );
+  }
 });
