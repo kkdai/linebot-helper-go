@@ -5,6 +5,7 @@ import {
   PHASE,
   MAX_RECONNECT_FAILURES,
   STABILITY_RESET_MS,
+  ECHO_TAIL_MS,
   computeBackoffMs,
   createInitialState,
   canStreamAudio,
@@ -135,19 +136,33 @@ test('PTT barge-in: pressing mic during AI_SPEAKING interrupts and returns to RE
   assert.ok(hasEffect(rInt.effects, 'send_json', (e) => e.payload.type === 'interrupt'));
 });
 
-test('handsfree barge-in: mic stays streamable during AI_SPEAKING and returns to RECORDING on interrupted', () => {
+test('handsfree half-duplex: mic stays open but muted during AI_SPEAKING and applies echo tail on SERVER_INTERRUPTED', () => {
   const { state: recState, connectionId } = connectToReady(createInitialState({ handsfree: true }));
   const rMic = step(recState, { type: 'MIC_ACQUIRED', micToken: recState.micToken });
   assert.equal(canStreamAudio(rMic.state), true);
 
   const rAudio = step(rMic.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(8) });
   assert.equal(rAudio.state.phase, PHASE.AI_SPEAKING);
-  assert.equal(canStreamAudio(rAudio.state), true);
+  assert.equal(rAudio.state.micActive, true);
+  assert.equal(hasEffect(rAudio.effects, 'release_mic'), false);
+  assert.equal(hasEffect(rAudio.effects, 'release_wake_lock'), false);
+  assert.equal(canStreamAudio(rAudio.state), false);
 
   const rInt = step(rAudio.state, { type: 'SERVER_INTERRUPTED', connectionId });
   assert.equal(rInt.state.phase, PHASE.RECORDING);
+  assert.equal(rInt.state.echoTailActive, true);
+  assert.equal(canStreamAudio(rInt.state), false);
   assert.ok(hasEffect(rInt.effects, 'interrupt_playback'));
   assert.ok(hasEffect(rInt.effects, 'clear_ai_bubble'));
+  assert.ok(hasEffect(rInt.effects, 'schedule_echo_tail', (e) => e.delayMs === ECHO_TAIL_MS));
+
+  const rTailDone = step(rInt.state, {
+    type: 'ECHO_TAIL_DONE',
+    turnId: rInt.state.turnId,
+    connectionId,
+  });
+  assert.equal(rTailDone.state.echoTailActive, false);
+  assert.equal(canStreamAudio(rTailDone.state), true);
 });
 
 test('1007 -> session_reset -> ready in PTT: releases mic, never sends end_of_speech for pre-reset activity, waits for next press', () => {
@@ -927,9 +942,16 @@ test('handsfree: turn_complete waits for PLAYBACK_DRAINED or SPEAKING_WATCHDOG t
   assert.equal(r.state.phase, PHASE.AI_SPEAKING);
   assert.ok(hasEffect(r.effects, 'schedule_speaking_watchdog'));
 
-  // PLAYBACK_DRAINED returns to RECORDING
+  // PLAYBACK_DRAINED returns to RECORDING with echo tail active
   r = step(r.state, { type: 'PLAYBACK_DRAINED', turnId: r.state.turnId });
   assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(r.state.echoTailActive, true);
+  assert.equal(canStreamAudio(r.state), false);
+  assert.ok(hasEffect(r.effects, 'schedule_echo_tail', (e) => e.delayMs === ECHO_TAIL_MS));
+
+  // After ECHO_TAIL_DONE, audio streaming resumes
+  r = step(r.state, { type: 'ECHO_TAIL_DONE', turnId: r.state.turnId, connectionId });
+  assert.equal(r.state.echoTailActive, false);
   assert.equal(canStreamAudio(r.state), true);
 
   // Late text chunk in RECORDING stays in RECORDING
@@ -1027,4 +1049,68 @@ test('AUTH_EXPIRED enters FAILED and displays expired message', () => {
   assert.ok(hasEffect(r.effects, 'close_ws', (e) => e.connectionId === connectionId));
   assert.ok(hasEffect(r.effects, 'show_error', (e) => e.message === '登入已過期，請關閉後重新開啟'));
   assert.equal(hasEffect(r.effects, 'schedule_reconnect'), false);
+});
+
+test('handsfree echo gate: stale ECHO_TAIL_DONE is ignored, tap-to-interrupt resumes immediately without echo tail, PTT unaffected', () => {
+  const { state: recState, connectionId } = connectToReady(createInitialState({ handsfree: true }));
+  let r = step(recState, { type: 'MIC_ACQUIRED', micToken: recState.micToken });
+  r = step(r.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  assert.equal(canStreamAudio(r.state), false);
+
+  r = step(r.state, { type: 'SERVER_TURN_COMPLETE', connectionId });
+  r = step(r.state, { type: 'SPEAKING_WATCHDOG', turnId: r.state.turnId });
+  assert.equal(r.state.phase, PHASE.RECORDING);
+  assert.equal(r.state.echoTailActive, true);
+  assert.equal(canStreamAudio(r.state), false);
+
+  // Stale turnId ignored
+  const rStaleTurn = step(r.state, {
+    type: 'ECHO_TAIL_DONE',
+    turnId: r.state.turnId - 1,
+    connectionId,
+  });
+  assert.equal(rStaleTurn.state.echoTailActive, true);
+  assert.equal(canStreamAudio(rStaleTurn.state), false);
+
+  // Stale connectionId ignored
+  const rStaleConn = step(r.state, {
+    type: 'ECHO_TAIL_DONE',
+    turnId: r.state.turnId,
+    connectionId: connectionId + 1,
+  });
+  assert.equal(rStaleConn.state.echoTailActive, true);
+  assert.equal(canStreamAudio(rStaleConn.state), false);
+
+  // Matching ECHO_TAIL_DONE lifts the gate
+  r = step(r.state, { type: 'ECHO_TAIL_DONE', turnId: r.state.turnId, connectionId });
+  assert.equal(r.state.echoTailActive, false);
+  assert.equal(canStreamAudio(r.state), true);
+
+  // Tap-to-interrupt during AI_SPEAKING in handsfree resumes immediately WITHOUT echo tail
+  r = step(r.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  assert.equal(r.state.phase, PHASE.AI_SPEAKING);
+  assert.equal(canStreamAudio(r.state), false);
+
+  const rTapInt = step(r.state, { type: 'PTT_START' });
+  assert.equal(rTapInt.state.phase, PHASE.RECORDING);
+  assert.equal(rTapInt.state.echoTailActive, false);
+  assert.equal(canStreamAudio(rTapInt.state), true);
+  assert.ok(hasEffect(rTapInt.effects, 'interrupt_playback'));
+  assert.ok(hasEffect(rTapInt.effects, 'send_json', (e) => e.payload.type === 'interrupt'));
+  assert.equal(hasEffect(rTapInt.effects, 'schedule_echo_tail'), false);
+
+  // Session reset clears echoTailActive
+  let rTail = step(rTapInt.state, { type: 'SERVER_AUDIO', connectionId, data: new ArrayBuffer(16) });
+  rTail = step(rTail.state, { type: 'SERVER_INTERRUPTED', connectionId });
+  assert.equal(rTail.state.echoTailActive, true);
+  const rReset = step(rTail.state, { type: 'SERVER_SESSION_RESET', connectionId, reason: 'goaway' });
+  assert.equal(rReset.state.echoTailActive, false);
+  assert.ok(hasEffect(rReset.effects, 'cancel_echo_tail_timer'));
+
+  // PTT RECORDING is unaffected
+  const { state: readyPtt } = connectToReady(createInitialState({ handsfree: false }));
+  let p = step(readyPtt, { type: 'PTT_START' });
+  p = step(p.state, { type: 'MIC_ACQUIRED', micToken: p.state.micToken });
+  assert.equal(p.state.phase, PHASE.RECORDING);
+  assert.equal(canStreamAudio(p.state), true);
 });
