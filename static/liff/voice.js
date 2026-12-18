@@ -5,16 +5,18 @@ import {
   canStreamAudio,
   micConstraints,
   transition,
-} from './state.js?v=10';
+} from './state.js?v=11';
 import {
   reportBootError,
   runBoot,
   tokenNeedsRefresh,
   readLastReloginAtMs,
   executeAuthRecovery,
-} from './boot.js?v=10';
+  newVoiceSessionId,
+} from './boot.js?v=11';
 
 // ── State & runtime handles ───────────────────────────────────────────────
+const sessionId = newVoiceSessionId();
 let state = createInitialState({
   online: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
   hidden: typeof document !== 'undefined' ? Boolean(document.hidden) : false,
@@ -79,7 +81,7 @@ class AudioStreamer {
     this.audioContext = ctx;
 
     await ctx.audioWorklet.addModule(
-      '/static/liff/audio-processors/capture.worklet.js?v=10'
+      '/static/liff/audio-processors/capture.worklet.js?v=11'
     );
     if (this.stopped) {
       this.stop();
@@ -208,7 +210,7 @@ class AudioPlayer {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         const ctx = new AudioCtx({ sampleRate: 24000 });
         await ctx.audioWorklet.addModule(
-          '/static/liff/audio-processors/playback.worklet.js?v=10'
+          '/static/liff/audio-processors/playback.worklet.js?v=11'
         );
         const node = new AudioWorkletNode(ctx, 'pcm-processor');
         node.port.onmessage = (evt) => {
@@ -508,7 +510,7 @@ function openWebSocket(connectionId) {
     return;
   }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const wsUrl = `${proto}://${location.host}/ws/voice/${encodeURIComponent(userId || 'anon')}`;
+  const wsUrl = `${proto}://${location.host}/ws/voice/${sessionId}`;
   const socket = new WebSocket(wsUrl);
   socket.binaryType = 'arraybuffer';
   ws = socket;
